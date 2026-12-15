@@ -1,6 +1,9 @@
 package com.music.bitchord.data
 
 import com.music.bitchord.data.model.ArtistRef
+import com.music.bitchord.data.model.HomeShelf
+import com.music.bitchord.data.model.ShelfItem
+import com.music.bitchord.data.model.ShelfLayout
 import com.music.bitchord.data.model.Song
 import com.music.bitchord.data.model.TopPick
 import com.music.bitchord.data.model.TopPickKind
@@ -18,6 +21,39 @@ class TopPicksTest {
         thumbnailUrl = null,
         artists = listOf(artist),
     )
+
+    @Test
+    fun moodShelvesReturnTheirOwnDirectSongsAndIgnoreGenericPlaylistFallback() {
+        fun shelf(title: String, id: String, duration: String) = listOf(
+            HomeShelf(
+                title = title,
+                items = listOf(
+                    ShelfItem(
+                        title = title + " 歌曲",
+                        subtitle = "歌手",
+                        thumbnailUrl = null,
+                        videoId = id,
+                        browseId = null,
+                        durationText = duration,
+                    ),
+                ),
+                layout = ShelfLayout.LIST,
+            ),
+        )
+        val focus = TopPicks.moodSongsFromShelves(shelf("学习", "101", "3:10"))
+        val party = TopPicks.moodSongsFromShelves(shelf("聚会", "202", "2:40"))
+        assertEquals(listOf("101"), focus.map { it.videoId })
+        assertEquals(listOf("202"), party.map { it.videoId })
+        assertEquals("3:10", focus.single().durationText)
+        // A playlist shelf is not mistaken for direct tracks; it still goes through expansion.
+        val playlistShelf = listOf(
+            HomeShelf(
+                title = "推荐歌单",
+                items = listOf(ShelfItem("某歌单", "", null, null, "VL123")),
+            ),
+        )
+        assertTrue(TopPicks.moodSongsFromShelves(playlistShelf).isEmpty())
+    }
 
     @Test
     fun rankingBlendsHistoryLocalChartAndLearnedAffinity() {
