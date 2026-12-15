@@ -24,17 +24,23 @@ class AudioQualityCeilingTest {
     }
 
     @Test
-    fun `high skips every source that can serve lossless and keeps JioSaavn`() {
-        lossless.forEach { assertFalse(it.name, AudioQuality.HIGH.permits(it)) }
+    fun `high skips lossless-only addons but keeps inside sources and JioSaavn`() {
+        // LX Music and official NetEase serve their own 128k/320k tiers and must
+        // never be hidden by a lossy connection ceiling.
+        lossless.filterNot { it == SourceKind.LX_MUSIC || it == SourceKind.NETEASE }
+            .forEach { assertFalse(it.name, AudioQuality.HIGH.permits(it)) }
+        assertTrue(AudioQuality.HIGH.permits(SourceKind.LX_MUSIC))
+        assertTrue(AudioQuality.HIGH.permits(SourceKind.NETEASE))
         assertTrue(AudioQuality.HIGH.permits(SourceKind.JIOSAAVN))
         assertTrue(AudioQuality.HIGH.permits(SourceKind.YOUTUBE))
     }
 
     @Test
-    fun `medium and low leave YouTube alone`() {
+    fun `medium and low keep YouTube plus inside sources`() {
+        val always = setOf(SourceKind.YOUTUBE, SourceKind.LX_MUSIC, SourceKind.NETEASE)
         for (ceiling in listOf(AudioQuality.MEDIUM, AudioQuality.LOW)) {
             SourceKind.entries.forEach { kind ->
-                assertEquals("$ceiling/$kind", kind == SourceKind.YOUTUBE, ceiling.permits(kind))
+                assertEquals("$ceiling/$kind", kind in always, ceiling.permits(kind))
             }
         }
     }

@@ -73,7 +73,8 @@ object PlaybackTracker {
     private class Session(
         var videoId: String,
         val cpn: String,
-        val tracking: Innertube.PlaybackTracking,
+        val tracking: Innertube.PlaybackTracking? = null,
+        val neteaseId: Long? = null,
     ) {
         var reportedSeconds = 0L
 
@@ -111,24 +112,52 @@ object PlaybackTracker {
      * a pause/resume does not register a second play.
      */
     fun onPlaying(videoId: String) {
-        if (!VIDEO_ID.matches(videoId)) return
-        if (Innertube.cookie == null) return
         // A downloaded track plays perfectly well with the radio off — the
         // whole point of downloading it — so this is the one place that has
         // to ask before trying rather than let a request find out the hard
         // way. [meteredConnection] is null exactly when there is no active
-        // network, which is the one case worth skipping outright rather than
-        // spending three retries on: nothing here is urgent enough to wait
-        // for connectivity to return, and the play was still counted by
-        // whichever surface reads local listening history.
+        // network.
         if (AppSettings.meteredConnection.value == null) return
         if (session?.videoId == videoId || opening == videoId) return
+        if (com.music.bitchord.data.YtMusicRepository.isNeteaseTrackId(videoId)) {
+            val id = videoId.toLongOrNull() ?: return
+            val state = com.music.bitchord.data.YtMusicRepository.neteaseGateway().sessions.state.value
+            if (!state.loggedIn || state.stale) return
+            opening = videoId
+            scope.launch(TrackLog.about(videoId)) {
+                try {
+                    openNetease(videoId, id)
+                } finally {
+                    if (opening == videoId) opening = null
+                }
+            }
+            return
+        }
+        if (!VIDEO_ID.matches(videoId)) return
+        if (Innertube.cookie == null) return
         opening = videoId
         scope.launch(TrackLog.about(videoId)) {
             try {
                 openWithRetries(videoId)
             } finally {
                 if (opening == videoId) opening = null
+            }
+        }
+    }
+
+    /** Starts a NetEase listening session; reportPlay sends the qualified play checkpoints. */
+    private suspend fun openNetease(videoId: String, id: Long) {
+        val gateway = com.music.bitchord.data.YtMusicRepository.neteaseGateway()
+        lock.withLock {
+            if (opening != videoId) return@withLock
+            var ok = false
+            runCatching { gateway.recordPlay(id, milliseconds = null) }
+                .onSuccess { ok = true }
+                .onFailure { TrackLog.w(TAG, "NetEase startplay failed for $videoId: ${it.message}") }
+            if (ok) {
+                session = Session(videoId, cpn = "", tracking = null, neteaseId = id)
+                _registeredPlays.value++
+                TrackLog.d(TAG, "NetEase listening session opened for $videoId")
             }
         }
     }
@@ -167,9 +196,27 @@ object PlaybackTracker {
     fun onProgress(videoId: String, positionSeconds: Long) {
         val current = session ?: return
         if (current.videoId != videoId) return
-        if (!current.atrSent && positionSeconds >= current.tracking.atrAfterSeconds) {
+        if (current.neteaseId != null) {
+            val covered = maxOf(current.reportedSeconds, current.flushingTo)
+            if (positionSeconds - covered < REPORT_INTERVAL_SECONDS) return
+            val deltaMs = (positionSeconds - covered).coerceAtLeast(0) * 1000L
+            current.flushingTo = positionSeconds
+            scope.launch(TrackLog.about(videoId)) {
+                runCatching {
+                    com.music.bitchord.data.YtMusicRepository.neteaseGateway()
+                        .recordPlay(current.neteaseId, milliseconds = deltaMs)
+                }.onFailure {
+                    TrackLog.w(TAG, "NetEase watchtime failed for $videoId: ${it.message}")
+                }.onSuccess {
+                    current.reportedSeconds = maxOf(current.reportedSeconds, positionSeconds)
+                }
+            }
+            return
+        }
+        val tracking = current.tracking ?: return
+        if (!current.atrSent && positionSeconds >= tracking.atrAfterSeconds) {
             current.atrSent = true
-            val atrUrl = current.tracking.atrUrl
+            val atrUrl = tracking.atrUrl
             if (atrUrl != null) {
                 scope.launch(TrackLog.about(videoId)) {
                     runCatching { Innertube.pingAtr(atrUrl, current.cpn) }
@@ -260,7 +307,7 @@ object PlaybackTracker {
             // gets the same answer.
             return@withLock true
         }
-        val fresh = Session(videoId, Innertube.newCpn(), tracking)
+        val fresh = Session(videoId, Innertube.newCpn(), tracking = tracking)
         val status = Innertube.pingPlayback(tracking.playbackUrl, fresh.cpn)
         session = fresh
         _registeredPlays.value++
@@ -269,7 +316,20 @@ object PlaybackTracker {
     }
 
     private suspend fun flush(target: Session, positionSeconds: Long, final: Boolean = false) {
-        val url = target.tracking.watchtimeUrl ?: return
+        if (target.neteaseId != null) {
+            val covered = maxOf(target.reportedSeconds, target.flushingTo)
+            val deltaMs = (positionSeconds - covered).coerceAtLeast(0) * 1000L
+            target.flushingTo = maxOf(target.flushingTo, positionSeconds)
+            lock.withLock {
+                com.music.bitchord.data.YtMusicRepository.neteaseGateway()
+                    .recordPlay(target.neteaseId, milliseconds = deltaMs)
+                target.reportedSeconds = maxOf(target.reportedSeconds, positionSeconds)
+                TrackLog.d(TAG, "NetEase playback reported for ${target.videoId} (+${deltaMs}ms${if (final) ", final" else ""})")
+            }
+            return
+        }
+        val tracking = target.tracking ?: return
+        val url = tracking.watchtimeUrl ?: return
         // A final report is worth sending even at a position already covered:
         // it is the `final=1` that matters, not the number.
         if (!final && positionSeconds <= target.reportedSeconds) return

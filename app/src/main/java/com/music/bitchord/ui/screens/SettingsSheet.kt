@@ -202,6 +202,8 @@ fun SettingsScreen(
     onOpenReplay: () -> Unit,
     /** Opens [DriveBackupScreen], under Backup and Restore. */
     onDriveBackup: () -> Unit,
+    /** Opens [WebDavBackupScreen], under Backup and Restore. */
+    onWebDavBackup: () -> Unit,
     onLyricsSources: () -> Unit,
     /** Opens the Home order and visibility editor. */
     onCustomizeHome: () -> Unit,
@@ -237,6 +239,7 @@ fun SettingsScreen(
     val context = LocalContext.current
 
     val wifiQuality by AppSettings.audioQualityWifi.collectAsStateWithLifecycle()
+    val neteaseMode by AppSettings.neteaseDataSourceMode.collectAsStateWithLifecycle()
     val cellularQuality by AppSettings.audioQualityCellular.collectAsStateWithLifecycle()
     val metered by AppSettings.meteredConnection.collectAsStateWithLifecycle()
     val crossfade by AppSettings.crossfadeSeconds.collectAsStateWithLifecycle()
@@ -504,7 +507,11 @@ fun SettingsScreen(
                         },
                         title = accountTitle,
                         subtitle = account?.email?.takeIf { it.isNotBlank() }
-                            ?: stringResource(if (signedIn) R.string.signed_in else R.string.not_signed_in),
+                            ?: if (neteaseMode) {
+                                if (signedIn) "已登录网易云音乐" else "点击登录网易云音乐"
+                            } else {
+                                stringResource(if (signedIn) R.string.signed_in else R.string.not_signed_in)
+                            },
                         onClick = onAccountScrobbling,
                     )
                 }
@@ -540,6 +547,21 @@ fun SettingsScreen(
                         title = sourceTitle,
                         subtitle = sourceSubtitle,
                         onClick = onSources,
+                    )
+                }
+                val neteaseModeTitle = "网易云数据源模式"
+                row(neteaseModeTitle, "netease", "youtube", "google", "数据源") {
+                    SettingsRow(
+                        icon = SfIcons.Cloud,
+                        title = neteaseModeTitle,
+                        subtitle = if (neteaseMode) "已启用：隐藏 YouTube/Google 登录提醒及专属设置" else "已关闭：恢复显示 YouTube 相关入口",
+                        trailing = {
+                            IosSwitch(
+                                checked = neteaseMode,
+                                onCheckedChange = AppSettings::setNeteaseDataSourceMode,
+                            )
+                        },
+                        onClick = { AppSettings.setNeteaseDataSourceMode(!neteaseMode) },
                     )
                 }
                 // One line on purpose: it qualifies the row above rather than
@@ -1117,6 +1139,7 @@ fun SettingsScreen(
                     onClick = { AppSettings.setHomeSpeedDial(!homeSpeedDial) },
                 )
             }
+            if (!neteaseMode) {
             val replaceVideosTitle = stringResource(R.string.prefer_music_only)
             row(replaceVideosTitle, "video", "audio", "music video", "convert", "song", "replace", "track") {
                 SettingsRow(
@@ -1132,6 +1155,7 @@ fun SettingsScreen(
                     onClick = { AppSettings.setPreferMusicOnly(!preferMusicOnly) },
                 )
             }
+            }
             val hideRecentsTitle = stringResource(R.string.hide_recents)
             row(hideRecentsTitle, "recents", "recent", "history", "feed", "home") {
                 SettingsRow(
@@ -1146,6 +1170,7 @@ fun SettingsScreen(
                     onClick = { AppSettings.setHideRecents(!hideRecents) },
                 )
             }
+            if (!neteaseMode) {
             val hideHomeVideosTitle = stringResource(R.string.hide_home_videos)
             row(hideHomeVideosTitle, "video", "music video", "feed", "home") {
                 SettingsRow(
@@ -1160,6 +1185,7 @@ fun SettingsScreen(
                     },
                     onClick = { AppSettings.setHideHomeVideos(!hideHomeVideos) },
                 )
+            }
             }
             val hideTopPicksTitle = stringResource(R.string.hide_top_picks)
             row(hideTopPicksTitle, "top picks", "recommendations", "feed", "home") {
@@ -1189,6 +1215,7 @@ fun SettingsScreen(
                     onClick = { AppSettings.setHideHomeMoods(!hideHomeMoods) },
                 )
             }
+            if (!neteaseMode) {
             val hideHomeChipsTitle = stringResource(R.string.hide_home_chips)
             row(hideHomeChipsTitle, "chips", "categories", "tabs", "podcasts", "relax", "feed", "home") {
                 SettingsRow(
@@ -1203,6 +1230,8 @@ fun SettingsScreen(
                     onClick = { AppSettings.setHideHomeChips(!hideHomeChips) },
                 )
             }
+            }
+            if (!neteaseMode) {
             val squareVideoThumbnailsTitle = stringResource(R.string.square_video_thumbnails)
             row(squareVideoThumbnailsTitle, "video", "thumbnail", "cover", "artwork", "player") {
                 SettingsRow(
@@ -1217,6 +1246,7 @@ fun SettingsScreen(
                     },
                     onClick = { AppSettings.setSquareVideoThumbnails(!squareVideoThumbnails) },
                 )
+            }
             }
         }
 
@@ -1828,6 +1858,10 @@ fun SettingsScreen(
             val driveBackupTitle = stringResource(R.string.drive_backup_title)
             row(driveBackupTitle, "backup", "restore", "google", "drive", "cloud") {
                 DriveBackupSettingsRow(title = driveBackupTitle, onClick = onDriveBackup)
+            }
+            val webDavBackupTitle = stringResource(R.string.webdav_backup_title)
+            row(webDavBackupTitle, "backup", "restore", "webdav", "cloud", "nas") {
+                WebDavBackupSettingsRow(title = webDavBackupTitle, onClick = onWebDavBackup)
             }
         }
 
@@ -2441,6 +2475,7 @@ internal fun AccountCard(
     onClick: (() -> Unit)? = null,
     /** Sits inside a [SettingsGroup] that already supplies the card, so draws none of its own. */
     grouped: Boolean = false,
+    neteaseMode: Boolean = false,
 ) {
     Row(
         modifier = Modifier
@@ -2500,9 +2535,13 @@ internal fun AccountCard(
             Spacer(Modifier.height(2.dp))
             Text(
                 text = account?.email?.takeIf { it.isNotBlank() }
-                    ?: stringResource(
-                        if (signedIn) R.string.youtube_music_account else R.string.tap_to_sign_in_google,
-                    ),
+                    ?: if (neteaseMode) {
+                        if (signedIn) "网易云音乐账号" else "点击登录网易云音乐"
+                    } else {
+                        stringResource(
+                            if (signedIn) R.string.youtube_music_account else R.string.tap_to_sign_in_google,
+                        )
+                    },
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 1,

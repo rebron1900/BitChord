@@ -70,7 +70,9 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.music.bitchord.R
+import com.music.bitchord.data.settings.AppSettings
 import com.music.bitchord.sharedui.resources.Res
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.music.bitchord.sharedui.resources.ic_google_g
 import com.music.bitchord.sharedui.resources.ic_logo
 import org.jetbrains.compose.resources.painterResource
@@ -106,12 +108,13 @@ fun OnboardingScreen(
     var page by rememberSaveable { mutableIntStateOf(PAGE_NAME) }
     var name by rememberSaveable { mutableStateOf(initialName) }
     val focusManager = LocalFocusManager.current
+    val neteaseMode by AppSettings.neteaseDataSourceMode.collectAsStateWithLifecycle()
 
-    BackHandler(enabled = page == PAGE_CONNECT) { page = PAGE_NAME }
+    BackHandler(enabled = page == PAGE_CONNECT && !neteaseMode) { page = PAGE_NAME }
     // "Sign in with Google" goes through the app's own sign-in WebView, raised
     // over this page; the account landing is what ends the welcome.
-    LaunchedEffect(signedIn, page) {
-        if (signedIn && page == PAGE_CONNECT) onFinish()
+    LaunchedEffect(signedIn, page, neteaseMode) {
+        if ((signedIn || neteaseMode) && page == PAGE_CONNECT) onFinish()
     }
 
     // The mesh never settles on one palette: each crossfade is as long as the
@@ -174,7 +177,9 @@ fun OnboardingScreen(
                             if (chosen.isEmpty()) return@next
                             focusManager.clearFocus()
                             onNameChosen(chosen)
-                            if (signedIn) onFinish() else page = PAGE_CONNECT
+                            // NetEase data-source mode skips the Google sign-in page;
+                            // the NetEase account can be connected later from Settings.
+                            if (signedIn || neteaseMode) onFinish() else page = PAGE_CONNECT
                         },
                     )
                     else -> ConnectPage(

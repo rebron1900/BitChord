@@ -119,12 +119,9 @@ fun MixesScreen(
                     )
                 }
             }
-            // Every mix here is made from an account's listening; signed out
-            // there is nothing to show but the way in.
-            if (!signedIn) {
-                item(key = "sign-in") { SignInBanner(onSignIn = onSignIn) }
-                return@LazyColumn
-            }
+            // Public NetEase recommendations/charts load without a login, so the
+            // page renders its state directly. Hidden sign-in banners belong to
+            // the legacy YouTube flow.
             when (state) {
                 is UiState.Loading -> feedSkeleton()
                 is UiState.Error -> item(key = "error") {

@@ -187,6 +187,7 @@ import com.music.bitchord.ui.screens.DriveBackupScreen
 import com.music.bitchord.ui.screens.DriveDevicesScreen
 import com.music.bitchord.ui.screens.DriveBackupAlerts
 import com.music.bitchord.ui.screens.DriveBackupAlertsHost
+import com.music.bitchord.ui.screens.WebDavBackupScreen
 import com.music.bitchord.ui.screens.AccountAndScrobblingScreen
 import com.music.bitchord.ui.screens.DiscordDialog
 import com.music.bitchord.ui.screens.DiscordDialogHost
@@ -202,6 +203,8 @@ import com.music.bitchord.ui.screens.ListenTogetherScreen
 import com.music.bitchord.ui.screens.PartyServerEditor
 import com.music.bitchord.ui.screens.SignatureApiEditor
 import com.music.bitchord.ui.components.GlobalProxyEditorAlert
+import com.music.bitchord.ui.components.LxSourceDialogState
+import com.music.bitchord.ui.screens.SourceAlertsHost
 import com.music.bitchord.ui.components.SourceProxyEditorAlert
 import com.music.bitchord.ui.screens.SettingsScreen
 import com.music.bitchord.ui.screens.SourceEditorAlert
@@ -451,6 +454,13 @@ internal fun <T> loadedWhole(songs: List<T>, continuation: String?): List<T> =
 
 
 class MainActivity : AppCompatActivity() {
+    override fun onStop() {
+        super.onStop()
+        // Leaving the app (Home, Recents, Back to exit) is the silent backup
+        // trigger: WorkManager takes it from here even if the process dies.
+        com.music.bitchord.data.backup.WebDavBackup.onAppBackgrounded(applicationContext)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
@@ -717,6 +727,8 @@ private fun BitChordApp(
     var confirmFixedVolume by remember { mutableStateOf(false) }
     // Google Drive backup's questions, asked in the frosted alert like the rest.
     val driveAlerts = remember { DriveBackupAlerts() }
+    // WebDAV backup's editor and confirmations, hosted by WebDavBackupAlertsHost.
+    val webdavBackupAlerts = remember { com.music.bitchord.ui.screens.WebDavBackupAlerts() }
     /** An addon search row tapped while the quality setting skips its addon; see [AddonBlockedAlert]. */
     var blockedAddonSong by remember { mutableStateOf<com.music.bitchord.data.model.Song?>(null) }
     /** An addon a download just went ahead without, and why; see [SourceRegistry.addonsLeftOutOfDownloads]. */
@@ -735,6 +747,7 @@ private fun BitChordApp(
     var showLastfmLogin by remember { mutableStateOf(false) }
     var showResonanceLogin by remember { mutableStateOf(false) }
     var showWebDavEditor by remember { mutableStateOf(false) }
+    val lxSourceDialogs = remember { LxSourceDialogState() }
     var showSmbEditor by remember { mutableStateOf(false) }
     // Discord Rich Presence: its own page under Account & integrations (a
     // route), its own full-screen sign-in, and one slot for whichever of its
@@ -872,6 +885,7 @@ private fun BitChordApp(
     // Every other surface follows the theme; Replay's page and stories remain
     // dark artwork either way. So is the welcome, drawn over all of it.
     val onboardingComplete by AppSettings.onboardingComplete.collectAsStateWithLifecycle()
+    val neteaseMode by AppSettings.neteaseDataSourceMode.collectAsStateWithLifecycle()
     // Held through the slide away as well, so the glyphs don't turn dark over
     // the mesh while it is still on its way off the screen.
     val onboardingShown = remember { MutableTransitionState(!onboardingComplete) }
@@ -3267,6 +3281,7 @@ private fun BitChordApp(
                                 signedIn = signedIn,
                                 account = account,
                                 channelName = selectedChannelName,
+                                neteaseMode = neteaseMode,
                                 onSignIn = {
                                     navigator.clear()
                                     webSession = WebSessionMode.SIGN_IN
@@ -3292,6 +3307,7 @@ private fun BitChordApp(
                                 onEditWebDav = { showWebDavEditor = true },
                                 onEditSmb = { showSmbEditor = true },
                                 onConfirmJioSaavn = { confirmJioSaavn = true },
+                                lxDialogs = lxSourceDialogs,
                             )
                         } else if (pageRoute == AppRoute.Downloads) {
                             DownloadManagerPage(
@@ -3313,6 +3329,11 @@ private fun BitChordApp(
                                 contentPadding = listPadding,
                                 onConfirmRestore = { driveAlerts.restore = it },
                                 onDone = { navigator.pop() },
+                            )
+                        } else if (pageRoute == AppRoute.WebDavBackup) {
+                            WebDavBackupScreen(
+                                contentPadding = listPadding,
+                                alerts = webdavBackupAlerts,
                             )
                         } else if (pageRoute == AppRoute.ListenTogether) {
                             ListenTogetherScreen(
@@ -3369,6 +3390,7 @@ private fun BitChordApp(
                                     navigator.push(AppRoute.Replay)
                                 },
                                 onDriveBackup = { navigator.push(AppRoute.DriveBackup) },
+                                onWebDavBackup = { navigator.push(AppRoute.WebDavBackup) },
                                 onLyricsSources = { showLyricsSources = true },
                                 onCustomizeHome = { showHomeLayoutEditor = true },
                                 onTranslationLanguage = { showTranslationLanguage = true },
@@ -3636,7 +3658,7 @@ private fun BitChordApp(
                                 isPlaying = player.isPlaying,
                                 title = stringResource(R.string.listen_now),
                                 signedIn = signedIn,
-                                onSignIn = { webSession = WebSessionMode.SIGN_IN },
+                                onSignIn = if (neteaseMode) null else ({ webSession = WebSessionMode.SIGN_IN }),
                                 onItemClick = { item, shelfTitle ->
                                     val song = shelfSong(item)
                                     // Hoisted because ShelfItem lives in :shared, and
@@ -3879,7 +3901,7 @@ private fun BitChordApp(
                                 sourceSwitcher = {
                                     SegmentedControl(
                                         options = listOf(
-                                            stringResource(R.string.search_source_youtube),
+                                            if (neteaseMode) "网易云" else stringResource(R.string.search_source_youtube),
                                             stringResource(R.string.library),
                                             stringResource(R.string.search_source_addons),
                                         ),
@@ -3952,6 +3974,17 @@ private fun BitChordApp(
                             )
                             else -> LibraryScreen(
                                 signedIn = signedIn,
+                                hideSignIn = neteaseMode,
+                                neteaseAccountName = if (neteaseMode) {
+                                    if (signedIn) account?.name ?: "网易云音乐" else "登录网易云音乐"
+                                } else null,
+                                neteaseAccountSubtitle = if (neteaseMode) {
+                                    if (signedIn) account?.email ?: "网易云音乐已登录"
+                                    else "点击登录网易云音乐，同步每日推荐、喜欢与歌单"
+                                } else null,
+                                onNeteaseAccountClick = if (neteaseMode) {
+                                    { navigator.push(AppRoute.AccountScrobbling) }
+                                } else null,
                                 state = libraryState,
                                 listState = libraryListState,
                                 onShelfItemClick = onLibraryItemClick,
@@ -4085,6 +4118,7 @@ private fun BitChordApp(
                         AppRoute.WearOs -> stringResource(R.string.wear_os_page_title)
                         AppRoute.DriveBackup -> stringResource(R.string.drive_backup_title)
                         AppRoute.DriveDevices -> stringResource(R.string.drive_devices_title)
+                        AppRoute.WebDavBackup -> stringResource(R.string.webdav_backup_title)
                         AppRoute.Equalizer -> stringResource(R.string.equalizer)
                         AppRoute.Settings -> stringResource(R.string.settings)
                         is AppRoute.SettingsSection -> stringResource(route.category.title)
@@ -6267,83 +6301,26 @@ private fun BitChordApp(
             )
         }
 
-        editingSource?.let { config ->
-            SourceEditorAlert(
-                hazeState = hazeState,
-                config = config,
-                onDismiss = { editingSource = null },
-                onSaved = { editingSource = null },
-                onDelete = {
-                    SourceRegistry.remove(config.id)
-                    editingSource = null
-                },
-                scope = scope,
-            )
-        }
+        SourceAlertsHost(
+            hazeState = hazeState,
+            editingSource = editingSource,
+            onEditingSourceChange = { editingSource = it },
+            editingSourceProxy = editingSourceProxy,
+            onEditingSourceProxyChange = { editingSourceProxy = it },
+            choosingSourceQuality = choosingSourceQuality,
+            onChoosingSourceQualityChange = { choosingSourceQuality = it },
+            lxDialogs = lxSourceDialogs,
+            confirmJioSaavn = confirmJioSaavn,
+            onConfirmJioSaavnChange = { confirmJioSaavn = it },
+            confirmBitPerfect = confirmBitPerfect,
+            onConfirmBitPerfectChange = { confirmBitPerfect = it },
+            scope = scope,
+        )
 
         if (showProxyEditor) {
             GlobalProxyEditorAlert(
                 hazeState = hazeState,
                 onDismiss = { showProxyEditor = false },
-            )
-        }
-
-        editingSourceProxy?.let { config ->
-            SourceProxyEditorAlert(
-                hazeState = hazeState,
-                config = config,
-                onDismiss = { editingSourceProxy = null },
-                onSaved = { editingSourceProxy = null },
-            )
-        }
-
-        choosingSourceQuality?.let { config ->
-            ChoiceAlert(
-                hazeState = hazeState,
-                title = stringResource(R.string.audio_quality),
-                message = null,
-                options = config.qualityOptions,
-                selected = config.activeQuality,
-                label = { it?.label.orEmpty() },
-                onSelect = { option ->
-                    // Off the stored config, not the one this list opened with:
-                    // a probe may have refreshed it since.
-                    SourceRegistry.config(config.id)?.let {
-                        SourceRegistry.update(it.copy(pickedQuality = option?.value))
-                    }
-                    choosingSourceQuality = null
-                },
-                onDismiss = { choosingSourceQuality = null },
-            )
-        }
-
-        if (confirmJioSaavn) {
-            ConfirmationAlert(
-                hazeState = hazeState,
-                title = stringResource(R.string.enable_jiosaavn),
-                description = stringResource(R.string.jiosaavn_mismatch_warning),
-                confirmLabel = stringResource(R.string.enable_anyway),
-                onConfirm = {
-                    SourceRegistry.configs.value
-                        .firstOrNull { it.kind == SourceKind.JIOSAAVN }
-                        ?.let { SourceRegistry.setEnabled(it.id, true) }
-                    confirmJioSaavn = false
-                },
-                onDismiss = { confirmJioSaavn = false },
-            )
-        }
-
-        confirmBitPerfect?.let { mode ->
-            ConfirmationAlert(
-                hazeState = hazeState,
-                title = stringResource(R.string.bit_perfect_confirm_title),
-                description = stringResource(R.string.bit_perfect_confirm_message),
-                confirmLabel = stringResource(R.string.enable),
-                onConfirm = {
-                    AppSettings.setBitPerfectMode(mode)
-                    confirmBitPerfect = null
-                },
-                onDismiss = { confirmBitPerfect = null },
             )
         }
 
@@ -6353,6 +6330,10 @@ private fun BitChordApp(
             hazeState = hazeState,
             // Back to the backup page, where the bar shows the restore running.
             onRestoreStarted = { if (navigator.visibleRoute() == AppRoute.DriveDevices) navigator.pop() },
+        )
+        com.music.bitchord.ui.screens.WebDavBackupAlertsHost(
+            alerts = webdavBackupAlerts,
+            hazeState = hazeState,
         )
 
         if (confirmFixedVolume) {

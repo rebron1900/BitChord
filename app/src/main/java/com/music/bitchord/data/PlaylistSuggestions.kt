@@ -48,7 +48,10 @@ object PlaylistSuggestions {
      */
     fun seeds(playlist: List<Song>, random: Random = Random.Default): List<Song> {
         val playable = playlist
-            .filter { it.localUri == null && !it.isPodcast && it.videoId.length == YOUTUBE_ID_LENGTH }
+            .filter {
+                it.localUri == null && !it.isPodcast &&
+                    (it.videoId.length == YOUTUBE_ID_LENGTH || YtMusicRepository.isNeteaseTrackId(it.videoId))
+            }
             .distinctBy { it.videoId }
         if (playable.isEmpty()) return emptyList()
         val newest = playable.last()

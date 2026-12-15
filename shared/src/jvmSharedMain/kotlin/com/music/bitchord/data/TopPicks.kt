@@ -622,12 +622,16 @@ object TopPicks {
             }
             if (kind != null) found.putIfAbsent(kind, item)
         }
-        if (found.isEmpty()) found[Mix.SUPERMIX] = mixes.first()
+        if (found.isEmpty()) {
+            mixes.take(Mix.entries.size).forEachIndexed { index, item ->
+                found[Mix.entries.getOrNull(index) ?: Mix.SUPERMIX] = item
+            }
+        }
         return found
     }
 
     private fun ShelfItem.isMix(): Boolean =
-        browseId?.removePrefix("VL")?.startsWith("RDTMAK") == true
+        browseId?.removePrefix("VL")?.let { it.startsWith("RDTMAK") || it.all(Char::isDigit) } == true
 
     private fun ShelfItem.watchTarget(): WatchTarget? =
         browseId?.removePrefix("VL")?.let { WatchTarget(playlistId = it) }
@@ -665,8 +669,17 @@ object TopPicks {
      */
     private suspend fun moodQueue(pick: TopPick): Result<List<Song>> = coroutineScope {
         val mood = pick.mood ?: return@coroutineScope Result.failure(IllegalStateException("mood card without a mood"))
-        val shelves = YtMusicRepository.moodGenreShelves(TopPickMood.CATEGORY_BROWSE_ID, mood.params)
-            .getOrElse { return@coroutineScope Result.failure(it) }
+        val shelves = YtMusicRepository.moodGenreShelves(
+            TopPickMood.CATEGORY_BROWSE_ID,
+            mood.params,
+            mood.name,
+        ).getOrElse { return@coroutineScope Result.failure(it) }
+        // NetEase mood shelves return tracks directly (a style-tag or keyword
+        // song list); YouTube shelves return playlists to expand. Handle both.
+        val directSongs = moodSongsFromShelves(shelves)
+        if (directSongs.isNotEmpty()) {
+            return@coroutineScope Result.success(directSongs.shuffled().take(MOOD_QUEUE))
+        }
         val playlists = { shelf: HomeShelf -> shelf.items.filter { it.browseId?.startsWith("VL") == true } }
         val candidates = shelves.filter { playlists(it).isNotEmpty() }
         val score = { shelf: HomeShelf ->
@@ -695,6 +708,23 @@ object TopPicks {
         if (songs.isEmpty()) Result.failure(IllegalStateException("$mood playlists were empty"))
         else Result.success(songs)
     }
+
+    /** Tracks carried directly on mood shelves, rather than playlists to expand. */
+    internal fun moodSongsFromShelves(shelves: List<HomeShelf>): List<Song> =
+        shelves.asSequence()
+            .flatMap { it.items.asSequence() }
+            .filter { it.browseId == null && !it.videoId.isNullOrBlank() }
+            .map { item ->
+                Song(
+                    videoId = item.videoId!!,
+                    title = item.title,
+                    artist = item.subtitle,
+                    thumbnailUrl = item.thumbnailUrl,
+                    durationText = item.durationText,
+                )
+            }
+            .distinctBy { it.videoId }
+            .toList()
 
     private const val MOOD_PLAYLISTS = 3
     private const val MOOD_QUEUE = 60

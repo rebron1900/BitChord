@@ -5,6 +5,7 @@ import org.jetbrains.compose.resources.DrawableResource
 import org.jetbrains.compose.resources.painterResource
 import androidx.compose.ui.graphics.Color
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.draw.clip
 import androidx.compose.foundation.background
 import androidx.compose.foundation.Image
@@ -81,6 +82,12 @@ import com.music.bitchord.ui.components.librarySkeleton
 @Composable
 fun LibraryScreen(
     signedIn: Boolean,
+    /** NetEase mode hides the Google sign-in prompt and still shows local/device sections. */
+    hideSignIn: Boolean = false,
+    /** NetEase login/status card shown above the library. */
+    neteaseAccountName: String? = null,
+    neteaseAccountSubtitle: String? = null,
+    onNeteaseAccountClick: (() -> Unit)? = null,
     state: UiState<LibraryPage>,
     listState: LazyListState,
     onShelfItemClick: (ShelfItem) -> Unit,
@@ -142,6 +149,39 @@ fun LibraryScreen(
                     )
                 }
             }
+            if (neteaseAccountName != null) {
+                item(key = "account-banner") {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = PAGE_GUTTER, vertical = 4.dp)
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(MaterialTheme.colorScheme.surfaceVariant)
+                            .clickable(enabled = onNeteaseAccountClick != null) { onNeteaseAccountClick?.invoke() }
+                            .padding(horizontal = 16.dp, vertical = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                text = neteaseAccountName,
+                                style = MaterialTheme.typography.titleMedium,
+                                color = MaterialTheme.colorScheme.onBackground,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            neteaseAccountSubtitle?.takeIf { it.isNotBlank() }?.let { subtitle ->
+                                Text(
+                                    text = subtitle,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
             item(key = "replay") { replay() }
             if (links.isNotEmpty()) {
                 item(key = "links") { LibraryLinkList(links = links, onClick = onShelfItemClick) }
@@ -157,7 +197,7 @@ fun LibraryScreen(
                     )
                 }
             }
-            if (!signedIn) {
+            if (!signedIn && !hideSignIn) {
                 item(key = "shelf:$PLAYLISTS") {
                     val emptyPlaylists = HomeShelf(PLAYLISTS, emptyList())
                     PlaylistShelf(
