@@ -11,6 +11,9 @@ import android.webkit.CookieManager
 import com.music.bitchord.data.innertube.potoken.PoTokenGenerator
 import com.music.bitchord.data.innertube.potoken.PoTokenWebView
 import com.music.bitchord.data.settings.AppSettings
+import com.music.bitchord.data.settings.AudioQuality
+import com.music.bitchord.data.sources.SourceKind
+import com.music.bitchord.data.sources.SourceRegistry
 import com.music.bitchord.data.sources.SourceResolver
 
 /**
@@ -47,6 +50,26 @@ object AndroidStreamHooks {
         }
         StreamResolver.maxKbps = { AppSettings.effectiveAudioQuality.maxKbps }
         StreamResolver.premiumAudio = { AppSettings.youtubePremiumAudio.value }
+        StreamResolver.neteaseEnabled = {
+            // Before SourceRegistry.init() the list is empty; the first playback cannot
+            // start before app startup completes, so an empty list means "not loaded yet".
+            val configs = SourceRegistry.configs.value
+            configs.isEmpty() || configs.any { it.kind == SourceKind.NETEASE && it.enabled && it.isComplete }
+        }
+        StreamResolver.neteaseLevel = {
+            when (AppSettings.effectiveAudioQuality) {
+                AudioQuality.LOSSLESS -> "lossless"
+                AudioQuality.LOW -> "standard"
+                else -> "exhigh"
+            }
+        }
+        StreamResolver.neteaseDownloadLevel = { maxKbps ->
+            when {
+                AppSettings.downloadQuality.value.keepsLossless -> "lossless"
+                maxKbps <= 128 -> "standard"
+                else -> "exhigh"
+            }
+        }
         InnerTubeXResolver.debugLogging = BuildConfig.DEBUG
     }
 
