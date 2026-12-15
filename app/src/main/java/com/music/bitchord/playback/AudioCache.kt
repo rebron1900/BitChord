@@ -1275,7 +1275,11 @@ object AudioCache {
                         return@runBlocking
                     }
                 }
-                runCatching { StreamResolver.resolve(videoId) }
+                runCatching {
+                    if (com.music.bitchord.data.YtMusicRepository.isNeteaseTrackId(videoId)) {
+                        SourceResolver.neteaseStream(videoId)?.url ?: StreamResolver.resolve(videoId)
+                    } else StreamResolver.resolve(videoId)
+                }
                     .onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }
                     .getOrNull()
                     ?.let { url ->
@@ -1467,13 +1471,24 @@ object AudioCache {
                 // and the pin would then stream the substitute after it. That
                 // track's way up is the second look — see [heldByYouTube].
                 val youTubeFilled = heldByYouTube(cacheKeyOf(Uri.parse("bitchord://watch?v=$next")))
-                val warmed = if (substitutable && target != null && !pinnedToYouTube && !youTubeFilled) {
-                    runCatching { SourceResolver.prefetchSubstitute(target) }
-                        .onFailure { TrackLog.d(TAG, "warm-up substitute failed for $next: ${it.message}", about = next) }
-                        .getOrNull()
-                        ?.also { StreamChoice.remember(next, it, substituted = true) }
-                } else {
-                    null
+                // NetEase rows always prefer the LX Music rotation (which itself falls back
+                // to official NetEase); never let the generic JioSaavn/addon prefetch pin
+                // another provider ahead of them.
+                val warmed = when {
+                    com.music.bitchord.data.YtMusicRepository.isNeteaseTrackId(next) &&
+                        !pinnedToYouTube && !youTubeFilled -> {
+                        runCatching { SourceResolver.neteaseStream(next) }
+                            .onFailure { TrackLog.d(TAG, "NetEase warm-up failed for $next: ${it.message}", about = next) }
+                            .getOrNull()
+                            ?.also { StreamChoice.remember(next, it, substituted = true) }
+                    }
+                    substitutable && target != null && !pinnedToYouTube && !youTubeFilled -> {
+                        runCatching { SourceResolver.prefetchSubstitute(target) }
+                            .onFailure { TrackLog.d(TAG, "warm-up substitute failed for $next: ${it.message}", about = next) }
+                            .getOrNull()
+                            ?.also { StreamChoice.remember(next, it, substituted = true) }
+                    }
+                    else -> null
                 }
                 // Safe to fill for the same reason in both cases: either nothing
                 // outranks YouTube and read-ahead is the only writer, or a
@@ -1494,7 +1509,11 @@ object AudioCache {
                         // minting it spends a client walk to fill a cache entry
                         // that is never read.
                         if (id == next && warmed != null) continue
-                        runCatching { StreamResolver.resolve(id) }
+                        runCatching {
+                            if (com.music.bitchord.data.YtMusicRepository.isNeteaseTrackId(id)) {
+                                SourceResolver.neteaseStream(id)?.url ?: StreamResolver.resolve(id)
+                            } else StreamResolver.resolve(id)
+                        }
                             .onFailure { TrackLog.d(TAG, "queue warm-up skipped $id: ${it.message}", about = id) }
                         delay(QUEUE_RESOLVE_STAGGER_MS)
                     }
@@ -1536,8 +1555,15 @@ object AudioCache {
                     .onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }
                     .getOrNull()
                 val stream = addon ?: runCatching {
-                    val url = StreamResolver.resolve(id)
-                    SourceStream(url, headers = StreamResolver.mediaHeadersFor(url))
+                    if (com.music.bitchord.data.YtMusicRepository.isNeteaseTrackId(id)) {
+                        SourceResolver.neteaseStream(id) ?: run {
+                            val url = StreamResolver.resolve(id)
+                            SourceStream(url, headers = StreamResolver.mediaHeadersFor(url))
+                        }
+                    } else {
+                        val url = StreamResolver.resolve(id)
+                        SourceStream(url, headers = StreamResolver.mediaHeadersFor(url))
+                    }
                 }
                     .onFailure {
                         if (it is kotlinx.coroutines.CancellationException) throw it

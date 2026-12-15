@@ -54,8 +54,9 @@ fun AudioQuality.permits(kind: SourceKind): Boolean = when (this) {
     // the slow half of the list: an addon fronting several catalogues walks
     // all of them before it answers, which is seconds spent to land on a
     // transcode JioSaavn already has at 320.
-    AudioQuality.HIGH -> !kind.canServeLossless
-    AudioQuality.MEDIUM, AudioQuality.LOW -> kind == SourceKind.YOUTUBE
+    AudioQuality.HIGH -> !kind.canServeLossless || kind == SourceKind.LX_MUSIC || kind == SourceKind.NETEASE
+    // NetEase/LX can deliberately serve 128k; they are not YouTube-only.
+    AudioQuality.MEDIUM, AudioQuality.LOW -> kind == SourceKind.YOUTUBE || kind == SourceKind.LX_MUSIC || kind == SourceKind.NETEASE
 }
 
 /**
@@ -435,6 +436,15 @@ object AppSettings {
      * without Premium only costs that account the faster anonymous route.
      */
     val youtubePremiumAudio = MutableStateFlow(false)
+
+    /**
+     * NetEase data-source mode (on by default for this branch).
+     *
+     * When on, the UI hides Google/YouTube sign-in prompts and YouTube-only settings,
+     * while NetEase supplies metadata and LX Music supplies playback. Turning it off
+     * restores the visible Google/YouTube rows for listeners who still want them.
+     */
+    val neteaseDataSourceMode = MutableStateFlow(true)
 
     /**
      * Widens stereo output via [com.music.bitchord.playback.SpatialAudioProcessor],
@@ -1237,6 +1247,7 @@ object AppSettings {
         dolbyAtmos.value = prefs.getBoolean(KEY_DOLBY_ATMOS, true)
         directSourceStream.value = prefs.getBoolean(KEY_DIRECT_SOURCE_STREAM, false)
         youtubePremiumAudio.value = prefs.getBoolean(KEY_YOUTUBE_PREMIUM_AUDIO, false)
+        neteaseDataSourceMode.value = prefs.getBoolean(KEY_NETEASE_DATA_SOURCE_MODE, true)
         spatialAudio.value = prefs.getBoolean(KEY_SPATIAL_AUDIO, false)
         equalizerEnabled.value = prefs.getBoolean(KEY_EQ_ENABLED, false)
         equalizerMode.value = runCatching {
@@ -1633,6 +1644,11 @@ object AppSettings {
     fun setDirectSourceStream(value: Boolean) {
         directSourceStream.value = value
         prefs.edit().putBoolean(KEY_DIRECT_SOURCE_STREAM, value).apply()
+    }
+
+    fun setNeteaseDataSourceMode(value: Boolean) {
+        neteaseDataSourceMode.value = value
+        prefs.edit().putBoolean(KEY_NETEASE_DATA_SOURCE_MODE, value).apply()
     }
 
     fun setYoutubePremiumAudio(value: Boolean) {
@@ -2723,6 +2739,7 @@ object AppSettings {
     private const val KEY_DOLBY_ATMOS = "dolby_atmos"
     private const val KEY_DIRECT_SOURCE_STREAM = "direct_source_stream"
     private const val KEY_YOUTUBE_PREMIUM_AUDIO = "youtube_premium_audio"
+    private const val KEY_NETEASE_DATA_SOURCE_MODE = "netease_data_source_mode"
     private const val KEY_SPATIAL_AUDIO = "spatial_audio"
     private const val KEY_EQ_ENABLED = "equalizer_enabled"
     private const val KEY_EQ_MODE = "equalizer_mode"

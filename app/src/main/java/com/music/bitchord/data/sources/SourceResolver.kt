@@ -283,6 +283,41 @@ object SourceResolver {
      * runs with sound already playing and is where a slow source's better answer
      * gets its hearing.
      */
+    /**
+     * The NetEase track [trackId] served by the enabled LX Music source first, then the
+     * official NetEase source as fallback. Used by playback and download for NetEase numeric ids,
+     * which otherwise carry no source key in Song.videoId.
+     */
+    suspend fun neteaseStream(
+        trackId: String,
+        forDownload: Boolean = false,
+        request: StreamRequest? = null,
+    ): SourceStream? {
+        val active = if (forDownload) SourceRegistry.activeForDownload() else SourceRegistry.activeForPlayback()
+        val candidates = neteaseCandidates(active)
+        val asked = request ?: if (forDownload) requestForDownload() else requestForNow()
+        return neteaseStreamFrom(candidates, trackId, asked)
+    }
+
+    /** LX Music is always asked before the official NetEase fallback for a numeric NetEase id. */
+    internal fun neteaseCandidates(sources: List<MusicSource>): List<MusicSource> =
+        sources
+            .filter { it.kind == SourceKind.LX_MUSIC || it.kind == SourceKind.NETEASE }
+            .sortedBy { it.kind.rank }
+
+    internal suspend fun neteaseStreamFrom(
+        candidates: List<MusicSource>,
+        trackId: String,
+        request: StreamRequest,
+    ): SourceStream? {
+        for (source in candidates) {
+            attempt(source) { source.stream(trackId, request) }?.let {
+                return it.copy(sourceConfigId = source.configId)
+            }
+        }
+        return null
+    }
+
     suspend fun substituteForYouTube(target: TrackMatcher.Target): SourceStream? {
         // Video rows always use YouTube's own stream unless the listener
         // explicitly converts the current item in the player. A module match

@@ -156,6 +156,7 @@ object SourceRegistry {
     fun init(context: Context) {
         // Same repair and degradation as AuthStore; see EncryptedPrefs.
         prefs = EncryptedPrefs.open(context, "bitchord_sources", "bitchord_sources_plain")
+        com.music.bitchord.data.lx.LxSources.init(context)
 
         val stored = prefs.getString(KEY_SOURCES, null)?.let(::decodeStored) ?: emptyList()
         val jioOptInMigrationDone = prefs.getBoolean(KEY_JIOSAAVN_OPT_IN_V1, false)
@@ -358,7 +359,9 @@ object SourceRegistry {
      */
     fun activeForPlayback(): List<MusicSource> {
         val ceiling = AppSettings.effectiveAudioQuality
-        return active().filter { ceiling.permits(it.kind) }
+        // LX Music serves every tier itself (128k/320k/FLAC/24bit) and is the
+        // playback provider for NetEase rows; never let a connection ceiling hide it.
+        return active().filter { it.kind == SourceKind.LX_MUSIC || ceiling.permits(it.kind) }
     }
 
     /**
@@ -374,6 +377,7 @@ object SourceRegistry {
         ceiling: AudioQuality = AppSettings.effectiveAudioQuality,
     ): Boolean {
         val kind = configId?.let { config(it)?.kind } ?: return true
+        if (kind == SourceKind.LX_MUSIC) return true
         return ceiling.permits(kind)
     }
 
@@ -619,7 +623,9 @@ object SourceRegistry {
         // Same protocol, same implementation — the kinds differ only in rank.
         SourceKind.CUSTOM_MODULE -> ModuleSource(config)
         SourceKind.MODULE -> ModuleSource(config)
+        SourceKind.LX_MUSIC -> com.music.bitchord.data.lx.LxMusicSource(config)
         SourceKind.JIOSAAVN -> JioSaavnSource(config)
+        SourceKind.NETEASE -> NeteaseSource(config)
         SourceKind.YOUTUBE -> YouTubeSource(config)
     }
 
@@ -664,7 +670,7 @@ object SourceRegistry {
             .build()
             .toString()
 
-    private val BUILT_IN_KINDS = listOf(SourceKind.JIOSAAVN, SourceKind.YOUTUBE)
+    private val BUILT_IN_KINDS = listOf(SourceKind.LX_MUSIC, SourceKind.JIOSAAVN, SourceKind.NETEASE, SourceKind.YOUTUBE)
 
     private const val KEY_SOURCES = "sources"
     /** One-shot migration: existing users must explicitly opt in again. */

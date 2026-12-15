@@ -127,6 +127,19 @@ enum class SourceKind(
         rank = 1,
     ),
 
+    /**
+     * 落雪音源（LX Music）JS 脚本：以网易云数据源为基础解析 128k/320k/flac/flac24bit
+     * 音频流。脚本在 QuickJS 沙盒中执行，用户可在音源设置中导入、切换与检测。
+     */
+    LX_MUSIC(
+        label = "落雪音源",
+        detail = "落雪音源（LX Music）JS 脚本，支持网易云 128k / 320k / FLAC / 24bit。",
+        labels = listOf("FLAC", "320k", "网易云"),
+        needsServer = false,
+        canServeLossless = true,
+        rank = 2,
+    ),
+
     JIOSAAVN(
         label = "JioSaavn",
         detail = "Optional JioSaavn streams up to 320kbps AAC/MP4. Catalogue matching can select the wrong song.",
@@ -134,7 +147,17 @@ enum class SourceKind(
         needsServer = false,
         canServeLossless = false,
         worthPrefetching = true,
-        rank = 2,
+        rank = 3,
+    ),
+
+    /** 网易云官方接口：元数据与试听兜底，会员账号可返回更高音质。 */
+    NETEASE(
+        label = "网易云音乐",
+        detail = "网易云官方接口，提供元数据与音频兜底（无损/高音质取决于账号权限）。",
+        labels = listOf("网易云", "无损 (会员)"),
+        needsServer = false,
+        canServeLossless = true,
+        rank = 4,
     ),
 
     /**
@@ -150,7 +173,7 @@ enum class SourceKind(
         labels = listOf("Lossy", "Full catalogue", "Radio"),
         needsServer = false,
         canServeLossless = false,
-        rank = 3,
+        rank = 5,
     ),
     ;
 

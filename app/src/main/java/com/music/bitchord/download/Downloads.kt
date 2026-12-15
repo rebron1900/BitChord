@@ -1500,6 +1500,12 @@ object Downloads {
      *   a mid-download refusal and has to ask for the same rung it started on.
      */
     private suspend fun routeFor(context: Context, track: Song, quality: DownloadQuality): Route {
+        // NetEase tracks keep their numeric id bare; prefer LX Music then official NetEase.
+        if (com.music.bitchord.data.YtMusicRepository.isNeteaseTrackId(track.videoId)) {
+            fromNetease(track, quality)?.let { kept ->
+                sourceRoute(context, track, kept)?.let { return it }
+            }
+        }
         val row = SourceRegistry.parseTrackKey(track.videoId)
         row?.let { (configId, trackId) ->
             fromRow(track, configId, trackId, quality)?.let { kept ->
@@ -1642,6 +1648,27 @@ object Downloads {
      *   spend searching cannot be a window in which the setting changes and the
      *   two halves of one decision disagree.
      */
+    /** Direct NetEase-id lookup through LX Music and the official NetEase fallback. */
+    private suspend fun fromNetease(track: Song, quality: DownloadQuality): Kept? {
+        val stream = try {
+            com.music.bitchord.data.sources.SourceResolver.neteaseStream(
+                track.videoId,
+                forDownload = true,
+                request = com.music.bitchord.data.sources.SourceResolver.requestForDownload(quality),
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "NetEase source lookup failed for ${track.videoId}: ${e.message}")
+            null
+        } ?: return null
+        val durationSec = sourceDurationSec(track)
+        return keepable(stream, durationSec)
+    }
+
+    private fun sourceDurationSec(track: Song): Int? =
+        com.music.bitchord.data.sources.TrackMatcher.secondsOf(track.durationText)
+
     private suspend fun fromSources(track: Song, quality: DownloadQuality): Kept? {
         val target = TrackMatcher.targetOf(track)
         val probes = java.util.concurrent.ConcurrentHashMap<String, Downloader.Probe>()

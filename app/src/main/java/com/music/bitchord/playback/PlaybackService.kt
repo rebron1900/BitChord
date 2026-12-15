@@ -6691,6 +6691,23 @@ class PlaybackService : MediaLibraryService() {
         videoId: String,
         target: TrackMatcher.Target,
     ): Resolved {
+        // NetEase rows carry their numeric song id as a bare video id. Resolve them through
+        // the LX Music source (then the official NetEase fallback), never through YouTube.
+        if (com.music.bitchord.data.YtMusicRepository.isNeteaseTrackId(videoId)) {
+            NerdStats.onLosslessRaceStart(videoId)
+            // Cold-start LX initialization parses crypto-js.js + host.js before the first
+            // resolve; 8s was shorter than that on slow devices and cancelled the sandbox.
+            val stream = withTimeoutOrNull(18_000L) { SourceResolver.neteaseStream(videoId) }
+            if (stream != null) {
+                val sourceName = stream.sourceConfigId?.let { SourceRegistry.config(it)?.displayName }
+                    ?: "落雪音源"
+                NerdStats.onSourceStream(videoId, stream.format, sourceName)
+                NerdStats.recordSource(videoId, sourceName)
+                return Resolved.Module(stream)
+            }
+            NerdStats.recordSource(videoId, "网易云音乐")
+            return Resolved.YouTube(StreamResolver.resolve(videoId))
+        }
         // A substitute already broke this track once — see
         // [StreamChoice.refuseSubstitutes]. Racing the modules again would find
         // the same catalogue holding the same unplayable URL, so there is
@@ -6843,6 +6860,15 @@ class PlaybackService : MediaLibraryService() {
      * short cut before the first note rather than a YouTube start and a seam.
      */
     private suspend fun resolveDirect(videoId: String, target: TrackMatcher.Target): Resolved {
+        if (com.music.bitchord.data.YtMusicRepository.isNeteaseTrackId(videoId)) {
+            NerdStats.onLosslessRaceStart(videoId)
+            val stream = withTimeoutOrNull(18_000L) { SourceResolver.neteaseStream(videoId) }
+                ?: throw java.io.IOException("No full NetEase stream available for $videoId")
+            val sourceName = stream.sourceConfigId?.let { SourceRegistry.config(it)?.displayName } ?: "落雪音源"
+            NerdStats.onSourceStream(videoId, stream.format, sourceName)
+            NerdStats.recordSource(videoId, sourceName)
+            return Resolved.Module(stream)
+        }
         val direct = runCatching { DirectSourceGate.lookup(videoId, target) }
             .onFailure { if (it is CancellationException) throw it }
             .getOrNull()
