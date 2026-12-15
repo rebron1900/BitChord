@@ -112,6 +112,16 @@ class AuthStore(context: Context) {
     val isSignedIn: Boolean
         get() = activeSession?.cookie?.let { hasApiSid(it) } == true
 
+    /** Encrypted NetEase session blob (cookies + profile) used by the NetEase data/playback source. */
+    var neteaseCredential: String?
+        get() = prefs.getString(KEY_NETEASE_CREDENTIAL, null)
+        set(value) = prefs.edit().putString(KEY_NETEASE_CREDENTIAL, value).apply()
+
+    /** Followed NetEase artists, persisted per account so artist/library state survives restarts. */
+    var neteaseArtistCache: String?
+        get() = prefs.getString(KEY_NETEASE_ARTIST_CACHE, null)
+        set(value) = prefs.edit().putString(KEY_NETEASE_ARTIST_CACHE, value).apply()
+
     /** The Discord account's bearer token. See DiscordRPC for why a user token. */
     var discordToken: String?
         get() = prefs.getString(KEY_DISCORD_TOKEN, null)
@@ -238,7 +248,8 @@ class AuthStore(context: Context) {
 
     fun signOut() {
         prefs.edit().remove(KEY_COOKIE).remove(KEY_SESSIONS)
-            .remove(KEY_ACTIVE_ACCOUNT).remove(KEY_ACTIVE_PROFILE).apply()
+            .remove(KEY_ACTIVE_ACCOUNT).remove(KEY_ACTIVE_PROFILE)
+            .remove(KEY_NETEASE_CREDENTIAL).apply()
         clearChannel()
         clearTransition()
         // The in-app browser keeps its own copy of the Google login, and a
@@ -262,6 +273,7 @@ class AuthStore(context: Context) {
          * reads degraded quietly and history was never written at all.
          */
         fun hasApiSid(cookieHeader: String): Boolean =
+            cookieHeader.startsWith("netease:") ||
             cookieHeader.split(';').any { entry ->
                 val name = entry.substringBefore('=').trim()
                 val value = entry.substringAfter('=', "").trim()
@@ -282,6 +294,8 @@ class AuthStore(context: Context) {
         private const val KEY_PENDING_TRANSITION_FROM = "pending_transition_from"
         private const val KEY_PENDING_TRANSITION_TO = "pending_transition_to"
         private const val KEY_TRANSITION_STARTED_AT = "transition_started_at"
+        private const val KEY_NETEASE_CREDENTIAL = "netease_credential"
+        private const val KEY_NETEASE_ARTIST_CACHE = "netease_artist_cache"
         private const val KEY_DISCORD_TOKEN = "discord_token"
         private const val KEY_WEBDAV_PASSWORD = "webdav_password"
         private const val KEY_SMB_PASSWORD = "smb_password"

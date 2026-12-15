@@ -893,8 +893,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         setSubscribedOnPage(browseId, target)
         viewModelScope.launch {
             if (YtMusicRepository.setSubscribed(current.channelId, target).isSuccess) {
-                // The Library tab's Subscriptions shelf is now out of date.
+                // The Library tab's 歌手 shelf is now out of date, and the tab
+                // may already be underneath this page rather than re-entered.
                 libraryStale = true
+                if (_library.value is UiState.Success) refresh(Feed.LIBRARY)
             } else {
                 setSubscribedOnPage(browseId, current.subscribed)
             }
@@ -1624,7 +1626,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         // Explore waits for its tab (see [onExploreShown]): its category list
         // and the dozen-odd artwork browses after it went out at launch with
         // Home's own requests, to the same host, for a page not yet opened.
-        if (_signedIn.value) {
+        if (_signedIn.value || AppSettings.neteaseDataSourceMode.value) {
             loadLibrary()
             loadAccount()
             loadPlaylists()
@@ -1719,7 +1721,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private fun loadAccount() {
         val identity = listenerKey()
         viewModelScope.launch {
-            val account = YtMusicRepository.account().getOrNull()
+            val account = if (AppSettings.neteaseDataSourceMode.value && !_signedIn.value) {
+                null
+            } else {
+                YtMusicRepository.account().getOrNull()
+            }
             if (identity != listenerKey()) return@launch
             _account.value = account
             // A channel picked in the in-app browser arrives as ids and nothing
@@ -1765,7 +1771,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
      */
     fun refresh(feed: Feed) {
         if (feed in _refreshing.value) return
-        if ((feed == Feed.LIBRARY || feed == Feed.MIXES) && !_signedIn.value) return
+        if ((feed == Feed.LIBRARY || feed == Feed.MIXES) &&
+            !_signedIn.value && !AppSettings.neteaseDataSourceMode.value
+        ) return
         val identity = listenerKey()
         _refreshing.value = _refreshing.value + feed
         viewModelScope.launch {
@@ -1812,7 +1820,6 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
      * may have changed; loads only the first time, or for a different listener.
      */
     fun onMixesShown() {
-        if (!_signedIn.value) return
         if (!mixesRequested || mixesRequestedFor != listenerKey()) loadMixes()
     }
 
@@ -2224,7 +2231,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun loadLibrary() {
-        if (!_signedIn.value) return
+        if (!_signedIn.value && !AppSettings.neteaseDataSourceMode.value) return
         val identity = listenerKey()
         _library.value = UiState.Loading
         viewModelScope.launch { fetchLibrary(identity) }
@@ -2238,7 +2245,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 // this ViewModel's scope, so it is cancelled with the screen and
                 // a liked track past the first page still reads as liked.
                 page.likedContinuation?.let { token -> syncLikedMusic(identity, token) }
-                if (page.isEmpty) UiState.Error(text(R.string.library_empty))
+                if (page.isEmpty && !AppSettings.neteaseDataSourceMode.value) UiState.Error(text(R.string.library_empty))
                 else UiState.Success(page.copy(likedContinuation = null))
             },
             onFailure = { UiState.Error(it.friendly()) },
@@ -2969,6 +2976,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     ?: BrowseType.PLAYLIST
             browseId.startsWith(LocalGroups.PREFIX) -> LocalGroups.typeOf(browseId) ?: fallback
             browseId.startsWith(OfflinePlaylists.PREFIX) -> BrowseType.PLAYLIST
+            browseId.startsWith("ncmal:") -> BrowseType.ALBUM
+            browseId.startsWith("ncmart:") -> BrowseType.ARTIST
             browseId.startsWith("UC") -> BrowseType.ARTIST
             browseId.startsWith("MPREb") || browseId.startsWith("VLOLAK") || browseId.startsWith("OLAK") -> BrowseType.ALBUM
             browseId.startsWith("VL") || browseId.startsWith("PL") -> BrowseType.PLAYLIST
@@ -4053,6 +4062,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
         viewModelScope.launch { runCatching { com.music.bitchord.data.listentogether.ListenTogether.leaveParty() } }
+        viewModelScope.launch { runCatching { YtMusicRepository.neteaseGateway().logout() } }
         authStore.signOut()
         listenerCache.clear()
         Innertube.cookie = null

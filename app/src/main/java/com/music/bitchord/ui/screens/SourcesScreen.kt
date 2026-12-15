@@ -43,6 +43,14 @@ import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import com.music.bitchord.ui.components.IosSwitch
+import com.music.bitchord.ui.components.LxSourceDialog
+import com.music.bitchord.ui.components.ChoiceAlert
+import com.music.bitchord.ui.components.ConfirmationAlert
+import com.music.bitchord.ui.components.GlobalProxyEditorAlert
+import com.music.bitchord.ui.components.LxSourceDialogHost
+import com.music.bitchord.ui.components.LxSourceDialogState
+import com.music.bitchord.ui.components.SourceProxyEditorAlert
+import com.music.bitchord.data.settings.BitPerfectMode
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -80,6 +88,9 @@ import com.music.bitchord.data.sources.SourceConfig
 import com.music.bitchord.data.sources.SourceHealth
 import com.music.bitchord.data.sources.SourceKind
 import com.music.bitchord.data.sources.SourceRegistry
+import com.music.bitchord.data.lx.LxAvailability
+import com.music.bitchord.data.lx.LxSourceInfo
+import com.music.bitchord.data.lx.LxSources
 import com.music.bitchord.ui.components.AddonEditorAlert
 import dev.chrisbanes.haze.HazeState
 import kotlinx.coroutines.Dispatchers
@@ -127,10 +138,14 @@ fun SourcesScreen(
     onEditSmb: () -> Unit,
     /** Opens the full-window warning before JioSaavn is opted into. */
     onConfirmJioSaavn: () -> Unit,
+    /** Which 落雪音源 alert is open, hoisted to the activity for frosted glass. */
+    lxDialogs: LxSourceDialogState,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
-    val configs by SourceRegistry.configs.collectAsStateWithLifecycle()
+    val neteaseMode by AppSettings.neteaseDataSourceMode.collectAsStateWithLifecycle()
+    val allConfigs by SourceRegistry.configs.collectAsStateWithLifecycle()
+    val configs = if (neteaseMode) allConfigs.filterNot { it.kind == SourceKind.YOUTUBE } else allConfigs
     val wifiQuality by AppSettings.audioQualityWifi.collectAsStateWithLifecycle()
     val cellularQuality by AppSettings.audioQualityCellular.collectAsStateWithLifecycle()
     val metered by AppSettings.meteredConnection.collectAsStateWithLifecycle()
@@ -209,6 +224,26 @@ fun SourcesScreen(
             .padding(contentPadding),
     ) {
         SettingsPageTitle(stringResource(R.string.source))
+
+        SettingsGroup(
+            header = "数据源模式",
+            footer = "开启后使用网易云音乐元数据与落雪音源播放，并隐藏 Google/YouTube 登录提醒及 YouTube 专属设置；关闭后可恢复显示那些入口。",
+        ) {
+            SettingsRow(
+                icon = SfIcons.Cloud,
+                title = "网易云数据源模式",
+                subtitle = if (neteaseMode) "已启用：网易云 + 落雪音源" else "已关闭：保留显示 YouTube 相关入口",
+                trailing = {
+                    IosSwitch(
+                        checked = neteaseMode,
+                        onCheckedChange = AppSettings::setNeteaseDataSourceMode,
+                    )
+                },
+                onClick = { AppSettings.setNeteaseDataSourceMode(!neteaseMode) },
+            )
+        }
+
+        LxSourcesSettings(dialogs = lxDialogs)
 
         SettingsGroup(
             header = stringResource(R.string.sources_order_header),
@@ -875,7 +910,9 @@ private fun SourceRow(
                 SourceKind.ADDON -> SfIcons.Extension
                 SourceKind.CUSTOM_MODULE -> SfIcons.Extension
                 SourceKind.MODULE -> SfIcons.Extension
+                SourceKind.LX_MUSIC -> SfIcons.Extension
                 SourceKind.JIOSAAVN -> SfIcons.GraphicEq // or some other icon
+                SourceKind.NETEASE -> SfIcons.Cloud
                 SourceKind.YOUTUBE -> SfIcons.PlayCircle
             },
             contentDescription = null,
@@ -1233,4 +1270,188 @@ internal fun SourceEditorAlert(
         onRemove = if (isNew) null else onDelete,
         onDismiss = onDismiss,
     )
+}
+
+
+/** 落雪音源（LX Music）脚本管理，使用与设置页一致的圆角分组卡片与详情弹窗。 */
+@Composable
+private fun LxSourcesSettings(dialogs: LxSourceDialogState) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val store = remember { LxSources.init(context) }
+    val sources by store.state.collectAsStateWithLifecycle()
+    val health by store.health.collectAsStateWithLifecycle()
+    val performance by store.performance.collectAsStateWithLifecycle()
+    val selectedId by store.selectedId.collectAsStateWithLifecycle()
+    var error by remember { mutableStateOf<String?>(null) }
+    var busy by remember { mutableStateOf(false) }
+    var testingAll by remember { mutableStateOf(false) }
+
+    SettingsGroup(
+        header = "落雪音源",
+        footer = "支持导入最多 12 个落雪音源（LX Music）JS 脚本。播放/下载按列表顺序轮询已启用音源：首选优先，失败自动尝试下一个，冷却中的音源排后兜底。",
+    ) {
+        sources.forEachIndexed { index, source ->
+            if (index > 0) RowDivider()
+            val state = health[source.id]
+            val perf = performance[source.id]
+            val now = System.currentTimeMillis()
+            val recentMs = perf?.recentTime(now)
+            val cooling = perf?.coolingDown(now) == true
+            val subtitle = buildString {
+                append(source.summary)
+                if (!source.enabled) append(" · 已禁用")
+                state?.let { append(" · "); append(it.message ?: it.status.name) }
+                recentMs?.let { append(" · "); append(it); append(" ms") }
+                if (cooling) append(" · 冷却中")
+            }
+            SettingsRow(
+                icon = SfIcons.Extension,
+                title = source.name,
+                badge = if (source.id == selectedId) "首选" else null,
+                subtitle = subtitle,
+                trailing = {
+                    IosSwitch(
+                        checked = source.enabled,
+                        onCheckedChange = { enabled ->
+                            scope.launch {
+                                runCatching { store.setEnabled(source.id, enabled) }
+                                    .onFailure { error = it.message ?: "切换失败" }
+                            }
+                        },
+                    )
+                },
+                onClick = { dialogs.dialog = LxSourceDialog.Detail(source.id) },
+            )
+        }
+        if (sources.isNotEmpty()) RowDivider()
+        SettingsRow(
+            icon = SfIcons.Add,
+            title = "导入落雪音源",
+            subtitle = if (sources.isEmpty()) "从文件选择器或链接导入 .js 音源脚本" else "已导入 ${sources.size} 个音源",
+            onClick = { dialogs.dialog = LxSourceDialog.ImportChoice },
+        )
+        RowDivider()
+        SettingsRow(
+            icon = SfIcons.Tune,
+            title = if (testingAll) "正在检测…" else "全部检测",
+            subtitle = "依次检测所有已导入音源的播放接口与测速",
+            enabled = !testingAll && sources.isNotEmpty(),
+            onClick = {
+                testingAll = true; error = null
+                scope.launch {
+                    runCatching { store.checkAllAvailability() }
+                        .onFailure { error = it.message ?: "检测失败" }
+                    testingAll = false
+                }
+            },
+        )
+    }
+    error?.let {
+        Text(
+            it,
+            color = MaterialTheme.colorScheme.error,
+            style = MaterialTheme.typography.bodyMedium,
+            modifier = Modifier.padding(horizontal = GROUP_INSET + 4.dp, vertical = 6.dp),
+        )
+    }
+}
+
+/**
+ * Source-related alerts and confirmations hosted over the whole app, so their
+ * frosted cards sample the activity's haze and their scrims cover the bars.
+ * Extracted from BitChordApp to keep that composable under the JVM method-size
+ * limit.
+ */
+@Composable
+fun SourceAlertsHost(
+    hazeState: HazeState,
+    editingSource: SourceConfig?,
+    onEditingSourceChange: (SourceConfig?) -> Unit,
+    editingSourceProxy: SourceConfig?,
+    onEditingSourceProxyChange: (SourceConfig?) -> Unit,
+    choosingSourceQuality: SourceConfig?,
+    onChoosingSourceQualityChange: (SourceConfig?) -> Unit,
+    lxDialogs: LxSourceDialogState,
+    confirmJioSaavn: Boolean,
+    onConfirmJioSaavnChange: (Boolean) -> Unit,
+    confirmBitPerfect: BitPerfectMode?,
+    onConfirmBitPerfectChange: (BitPerfectMode?) -> Unit,
+    scope: kotlinx.coroutines.CoroutineScope,
+) {
+    editingSource?.let { config ->
+        SourceEditorAlert(
+            hazeState = hazeState,
+            config = config,
+            onDismiss = { onEditingSourceChange(null) },
+            onSaved = { onEditingSourceChange(null) },
+            onDelete = {
+                SourceRegistry.remove(config.id)
+                onEditingSourceChange(null)
+            },
+            scope = scope,
+        )
+    }
+
+    editingSourceProxy?.let { config ->
+        SourceProxyEditorAlert(
+            hazeState = hazeState,
+            config = config,
+            onDismiss = { onEditingSourceProxyChange(null) },
+            onSaved = { onEditingSourceProxyChange(null) },
+        )
+    }
+
+    choosingSourceQuality?.let { config ->
+        ChoiceAlert(
+            hazeState = hazeState,
+            title = stringResource(R.string.audio_quality),
+            message = null,
+            options = config.qualityOptions,
+            selected = config.activeQuality,
+            label = { it?.label.orEmpty() },
+            onSelect = { option ->
+                SourceRegistry.config(config.id)?.let {
+                    SourceRegistry.update(it.copy(pickedQuality = option?.value))
+                }
+                onChoosingSourceQualityChange(null)
+            },
+            onDismiss = { onChoosingSourceQualityChange(null) },
+        )
+    }
+
+    LxSourceDialogHost(
+        state = lxDialogs,
+        hazeState = hazeState,
+    )
+
+    if (confirmJioSaavn) {
+        ConfirmationAlert(
+            hazeState = hazeState,
+            title = stringResource(R.string.enable_jiosaavn),
+            description = stringResource(R.string.jiosaavn_mismatch_warning),
+            confirmLabel = stringResource(R.string.enable_anyway),
+            onConfirm = {
+                SourceRegistry.configs.value
+                    .firstOrNull { it.kind == SourceKind.JIOSAAVN }
+                    ?.let { SourceRegistry.setEnabled(it.id, true) }
+                onConfirmJioSaavnChange(false)
+            },
+            onDismiss = { onConfirmJioSaavnChange(false) },
+        )
+    }
+
+    confirmBitPerfect?.let { mode ->
+        ConfirmationAlert(
+            hazeState = hazeState,
+            title = stringResource(R.string.bit_perfect_confirm_title),
+            description = stringResource(R.string.bit_perfect_confirm_message),
+            confirmLabel = stringResource(R.string.enable),
+            onConfirm = {
+                AppSettings.setBitPerfectMode(mode)
+                onConfirmBitPerfectChange(null)
+            },
+            onDismiss = { onConfirmBitPerfectChange(null) },
+        )
+    }
 }

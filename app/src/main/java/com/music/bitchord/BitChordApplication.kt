@@ -114,6 +114,8 @@ class BitChordApplication : Application(), SingletonImageLoader.Factory, Configu
         // PlaybackService shares this process, so seeding the cookie here means
         // stream resolution is authenticated from the first play onwards.
         authStore = AuthStore(this)
+        com.music.bitchord.data.YtMusicRepository.installNetease(com.music.bitchord.auth.NeteaseVault(authStore))
+        com.music.bitchord.data.YtMusicRepository.installNeteaseArtistCache(com.music.bitchord.auth.NeteaseArtistVault(authStore))
         // Opened off the main thread, alongside everything below: none of these
         // reads a setting or the session, and between them they are the slowest
         // opens at startup — SourceRegistry's encrypted store most of all.
@@ -232,6 +234,8 @@ class BitChordApplication : Application(), SingletonImageLoader.Factory, Configu
         // Before anything could run a scheduled backup: its worker reads the
         // account and the schedule this loads.
         com.music.bitchord.data.backup.DriveBackup.init(this)
+        // Reads WebDAV backup config and schedules its daily safety net.
+        com.music.bitchord.data.backup.WebDavBackup.init(this)
         // Initialize LastFM with saved settings if available
         initLastfm()
         // The public "apps open right now" count; see Presence.
