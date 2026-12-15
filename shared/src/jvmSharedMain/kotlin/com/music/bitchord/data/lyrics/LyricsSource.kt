@@ -97,6 +97,11 @@ enum class LyricsSource(
         detail = "Whole lines, strong outside the English catalogue",
         wordSynced = false,
     ),
+    NETEASE(
+        label = "网易云音乐",
+        detail = "LRC / YRC 逐字歌词，支持原文翻译",
+        wordSynced = true,
+    ),
     LRCLIB(
         label = "LRCLIB",
         detail = "Whole lines only, and always up",

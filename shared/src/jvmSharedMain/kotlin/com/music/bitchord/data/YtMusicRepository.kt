@@ -38,11 +38,27 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.JsonObject
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import com.music.bitchord.data.netease.NeteaseArtistCache
+import com.music.bitchord.data.netease.NeteaseArtistCacheVault
+import com.music.bitchord.data.netease.NeteaseRepository
+import com.music.bitchord.data.netease.NeteaseService
+import com.music.bitchord.data.netease.NeteaseTokenVault
 
 /** Suspend API over Innertube. Every call returns a Result so the UI can show a real error. */
 object YtMusicRepository {
 
     private const val TAG = "BitChord"
+
+    /** Installs the persistent NetEase credential vault (app startup). */
+    fun installNetease(vault: NeteaseTokenVault) { NeteaseService.install(vault) }
+
+    /** Installs the persistent followed-artist cache used alongside the NetEase account. */
+    fun installNeteaseArtistCache(vault: NeteaseArtistCacheVault) { NeteaseArtistCache.install(vault) }
+
+    fun neteaseGateway() = NeteaseService.gateway()
+
+    /** Whether [videoId] is a NetEase track id rather than a YouTube video id. */
+    fun isNeteaseTrackId(videoId: String): Boolean = NeteaseRepository.isNeteaseId(videoId)
     private val moodGenreShelfCache = ConcurrentHashMap<String, List<HomeShelf>>()
     // Includes unchanged video fallbacks as well as successful matches. The
     // queue prefetcher asks before a track becomes current; remembering its
@@ -98,6 +114,7 @@ object YtMusicRepository {
      */
     suspend fun home(chipParams: String? = null): Result<HomeFeed> =
         call(if (chipParams == null) "home" else "home:chip") {
+            return@call NeteaseRepository.home()
             val home = Innertube.browse("FEmusic_home", chipParams)
             HomeFeed(
                 shelves = InnertubeParser.parseHome(home),
@@ -107,10 +124,11 @@ object YtMusicRepository {
         }
 
     /** Recently played is rendered independently, at the top of the Play page. */
-    suspend fun homeRecentlyPlayed(): Result<HomeShelf?> = call("home:recent") { recentlyPlayed() }
+    suspend fun homeRecentlyPlayed(): Result<HomeShelf?> = call("home:recent") { NeteaseRepository.homeRecentlyPlayed() }
 
     /** Extra Play shelves are independently fetchable so each can appear as soon as it arrives. */
     suspend fun homeSupplement(browseId: String): Result<List<HomeShelf>> = call("home:$browseId") {
+        return@call NeteaseRepository.homeSupplement(browseId)
         shelvesOf(browseId)
     }
 
@@ -126,6 +144,7 @@ object YtMusicRepository {
      * FEmusic_new_releases are one-shot and don't participate.
      */
     suspend fun moreHome(token: String): Result<HomeFeed> = call("home:more") {
+        return@call HomeFeed(emptyList(), null, emptyList())
         val response = Innertube.browseContinuation(token)
         HomeFeed(
             shelves = InnertubeParser.parseHomeContinuation(response),
@@ -202,10 +221,11 @@ object YtMusicRepository {
      * a shelf on the home page and stops at [RECENT_LIMIT] so it stays a shelf,
      * whereas this is the page you open when twenty is not enough.
      */
-    suspend fun history(): Result<List<Song>> = call("history") { fetchHistory() }
+    suspend fun history(): Result<List<Song>> = call("history") { NeteaseRepository.history() }
 
     /** Account listening history for the Recents feed. */
     suspend fun recents(): Result<List<Song>> = call("recents") {
+        return@call NeteaseRepository.recentSongs(100)
         if (Innertube.cookie != null) {
             val history = runCatching { fetchHistory() }.getOrDefault(emptyList())
             if (history.isNotEmpty()) return@call history
@@ -215,7 +235,7 @@ object YtMusicRepository {
 
     /** Removes a track from the account's listening history via its feedback token. */
     suspend fun removeFromHistory(token: String): Result<Unit> = call("removeFromHistory") {
-        Innertube.sendFeedback(token)
+        Unit
     }
 
     /** Invalidates the in-memory history cache so the next load fetches fresh data. */
@@ -284,6 +304,11 @@ object YtMusicRepository {
         excludeSongIds: Set<String> = emptySet(),
         shelves: List<HomeShelf>? = null,
     ): Result<List<Song>> = call("quickPicks") {
+        if (shelves != null) {
+            val fromProvided = quickPicksFromHome(shelves, excludeSongIds)
+            if (fromProvided.isNotEmpty()) return@call fromProvided
+        }
+        return@call NeteaseRepository.quickPicks(excludeSongIds)
         val home = shelves ?: runCatching { InnertubeParser.parseHome(Innertube.browse("FEmusic_home")) }.getOrDefault(emptyList())
 
         // Each step below tops the list up rather than replacing it: a home feed of mostly
@@ -341,6 +366,7 @@ object YtMusicRepository {
 
     /** The server-defined mood and genre categories used by Explore. */
     suspend fun moodAndGenres(): Result<List<MoodGenreSection>> = call("moods-and-genres") {
+        return@call NeteaseRepository.moodAndGenres()
         InnertubeParser.parseMoodAndGenres(Innertube.browse("FEmusic_moods_and_genres"))
     }
 
@@ -349,8 +375,13 @@ object YtMusicRepository {
      * supplies its tile artwork, so caching it avoids a second request when a
      * user taps a category whose cover has already appeared.
      */
-    suspend fun moodGenreShelves(browseId: String, params: String?): Result<List<HomeShelf>> {
-        val key = "$browseId:${params.orEmpty()}"
+    suspend fun moodGenreShelves(
+        browseId: String,
+        params: String?,
+        mood: String? = null,
+    ): Result<List<HomeShelf>> {
+        if (true) return Result.success(NeteaseRepository.moodGenreShelves(browseId, params, mood))
+        val key = "$browseId:${params.orEmpty()}:${mood.orEmpty()}"
         moodGenreShelfCache[key]?.let { return Result.success(it) }
         return call("mood-genre:$browseId") {
             InnertubeParser.parseHome(Innertube.browse(browseId, params))
@@ -378,6 +409,7 @@ object YtMusicRepository {
      */
     suspend fun searchPage(query: String, filter: SearchFilter, anonymous: Boolean = true): Result<SearchPage> =
         call("search:${filter.name}") {
+            return@call NeteaseRepository.searchPage(query, filter)
             InnertubeParser.parseSearchPage(
                 Innertube.search(query, filter.params, anonymous),
                 includeVideos = filter == SearchFilter.VIDEOS,
@@ -388,6 +420,7 @@ object YtMusicRepository {
 
     /** Fetches the next page of a search only when the result list needs it. */
     suspend fun searchContinuation(token: String, filter: SearchFilter): Result<SearchPage> = call("search:continuation") {
+        return@call SearchPage(emptyList(), null)
         InnertubeParser.parseSearchPage(
             Innertube.searchContinuation(token),
             includeVideos = filter == SearchFilter.VIDEOS,
@@ -416,6 +449,7 @@ object YtMusicRepository {
      */
     suspend fun searchSuggestions(input: String): Result<List<String>> =
         call("suggest") {
+            return@call NeteaseRepository.searchSuggestions(input)
             InnertubeParser.parseSearchSuggestions(Innertube.searchSuggestions(input))
         }
 
@@ -437,6 +471,7 @@ object YtMusicRepository {
      */
     suspend fun searchTypeahead(input: String): Result<SearchPage> =
         call("typeahead:$input") {
+            return@call NeteaseRepository.searchTypeahead(input)
             val cards = InnertubeParser.parseSearchSuggestionEntities(Innertube.searchSuggestions(input))
                 .distinctBy { it.identityKey() }
             if (cards.isNotEmpty()) return@call SearchPage(cards, continuation = null)
@@ -480,6 +515,8 @@ object YtMusicRepository {
      */
     suspend fun resolveAudio(song: Song): Song {
         if (!song.isVideo) return song
+        // NetEase rows use numeric ids and have no YouTube counterpart to search for.
+        if (isNeteaseTrackId(song.videoId)) return song
         audioVersionCache[song.videoId]?.let { return it }
         officialVersion(song, wantAudio = true)?.let { audio ->
             audioVersionCache[song.videoId] = audio
@@ -583,6 +620,7 @@ object YtMusicRepository {
 
     /** Signed-in profile for the settings header. Null when signed out. */
     suspend fun account(): Result<Account> = call("account") {
+        return@call NeteaseRepository.account()
         InnertubeParser.parseAccount(Innertube.accountMenu())
             ?: error("No account details")
     }
@@ -598,6 +636,7 @@ object YtMusicRepository {
      * treated the same as a failure and the other route is tried.
      */
     suspend fun accountChannels(): Result<List<AccountChannel>> = call("channels") {
+        return@call NeteaseRepository.accountChannels()
         val viaInnertube = runCatching {
             InnertubeParser.parseAccountChannels(Innertube.accountsList())
         }.onFailure { Log.w(TAG, "accounts_list unavailable: ${it.message}") }
@@ -617,6 +656,7 @@ object YtMusicRepository {
      * no saved albums) is dropped rather than failing the whole page.
      */
     suspend fun library(): Result<LibraryPage> = call("library") {
+        return@call NeteaseRepository.library()
         coroutineScope {
             // Liked Music is read one page at a time. The first page is what
             // the Library tab needs to fill and is published straight away;
@@ -694,6 +734,7 @@ object YtMusicRepository {
      */
     suspend fun radio(videoId: String, preferVideo: Boolean = false): Result<List<Song>> =
         call("radio:$videoId:$preferVideo") {
+            return@call NeteaseRepository.radio(videoId)
             InnertubeParser.parseWatchQueue(Innertube.next(videoId), preferVideo = preferVideo)
         }
 
@@ -714,6 +755,7 @@ object YtMusicRepository {
      * is the honest answer to an ambiguous question rather than a wrong one.
      */
     suspend fun findArtistPageId(name: String): Result<String?> = call("artistByName:$name") {
+        return@call NeteaseRepository.findArtistPageId(name)
         if (normalizedArtistName(name).isEmpty()) return@call null
         val filter = SearchFilter.ARTISTS
         InnertubeParser.parseSearchPage(Innertube.search(name, filter.params)).rows
@@ -731,6 +773,7 @@ object YtMusicRepository {
      * either way. A track's own watch queue entry always names both.
      */
     suspend fun trackLinks(videoId: String): Result<Song> = call("links:$videoId") {
+        return@call NeteaseRepository.trackLinks(videoId)
         InnertubeParser.parseWatchQueue(Innertube.next(videoId))
             .firstOrNull { it.videoId == videoId }
             ?: error("no watch entry for $videoId")
@@ -782,6 +825,7 @@ object YtMusicRepository {
      * being read — see [moreSongs].
      */
     suspend fun browseSongs(browseId: String): Result<SongPage> = call("browse:$browseId") {
+        return@call NeteaseRepository.browseSongs(browseId)
         val response = Innertube.browse(browseId)
         val page = if (browseId.startsWith("MPREb")) {
             albumPageOf(response)
@@ -853,7 +897,7 @@ object YtMusicRepository {
 
     /** The page [SongPage.continuation] points at. */
     suspend fun moreSongs(token: String): Result<SongPage> = call("browse:more") {
-        pageOf(Innertube.browseContinuation(token), showByToken[token])
+        return@call NeteaseRepository.browseSongs(token)
     }
 
     /**
@@ -878,6 +922,7 @@ object YtMusicRepository {
      * a menu that would otherwise have to guess.
      */
     suspend fun playlistOwned(browseId: String): Result<Boolean?> = call("owner:$browseId") {
+        return@call NeteaseRepository.playlistOwned(browseId)
         InnertubeParser.parsePlaylistOwned(Innertube.browse(browseId))
     }
 
@@ -919,7 +964,7 @@ object YtMusicRepository {
      * Takes as long as the list is long — see [songsPaged].
      */
     suspend fun allSongs(browseId: String): Result<List<Song>> = call("all:$browseId") {
-        songsPaged(browseId).ifEmpty { error("No tracks here") }
+        return@call NeteaseRepository.allSongs(browseId)
     }
 
     /**
@@ -1032,16 +1077,17 @@ object YtMusicRepository {
      * is the only moment the answer is looked at.
      */
     suspend fun songMenu(videoId: String): Result<SongMenu> = call("menu:$videoId") {
+        return@call NeteaseRepository.songMenu(videoId)
         InnertubeParser.parseSongMenu(Innertube.next(videoId), videoId)
             ?: error("no menu for $videoId")
     }
 
     suspend fun rate(videoId: String, status: LikeStatus): Result<Unit> =
-        call("rate:$videoId") { Innertube.rate(videoId, status) }
+        call("rate:$videoId") { NeteaseRepository.rate(videoId, status) }
 
     /** Adds or removes a track from the library; [token] says which. */
     suspend fun setLibraryStatus(token: String): Result<Unit> =
-        call("library:feedback") { Innertube.sendFeedback(token) }
+        call("library:feedback") { Unit }
 
     /**
      * Saves an album or playlist to the library, or removes it. [playlistId] is
@@ -1054,10 +1100,10 @@ object YtMusicRepository {
      * button (a signed-out response, or a release YouTube marks unsaveable).
      */
     suspend fun releaseLibraryState(browseId: String): Result<LibraryState?> =
-        call("library-state:$browseId") { InnertubeParser.parseLibraryState(Innertube.browse(browseId)) }
+        call("library-state:$browseId") { NeteaseRepository.releaseLibraryState(browseId) }
 
     suspend fun setSaved(playlistId: String, saved: Boolean): Result<Unit> =
-        call("library:$playlistId") { Innertube.ratePlaylist(playlistId, saved) }
+        call("library:$playlistId") { NeteaseRepository.setSaved(playlistId, saved) }
 
     /**
      * Subscribes to an artist's channel, or unsubscribes. [channelId] is the one
@@ -1065,7 +1111,7 @@ object YtMusicRepository {
      * [com.music.bitchord.data.model.SubscriptionState].
      */
     suspend fun setSubscribed(channelId: String, subscribed: Boolean): Result<Unit> =
-        call("subscription:$channelId") { Innertube.setSubscribed(channelId, subscribed) }
+        call("subscription:$channelId") { NeteaseRepository.setSubscribed(channelId, subscribed) }
 
     /**
      * The playlists a track can be added to. Paged because accounts with long
@@ -1073,6 +1119,7 @@ object YtMusicRepository {
      * library-feed response.
      */
     suspend fun userPlaylists(): Result<List<UserPlaylist>> = call("playlists") {
+        return@call NeteaseRepository.userPlaylists()
         InnertubeParser.parseUserPlaylists(libraryItemsPaged(LIBRARY_PLAYLISTS))
     }
 
@@ -1080,6 +1127,7 @@ object YtMusicRepository {
      * All playlists in user library (including Liked Music and saved playlists).
      */
     suspend fun libraryPlaylists(): Result<List<ShelfItem>> = call("libraryPlaylists") {
+        return@call NeteaseRepository.libraryPlaylists()
         InnertubeParser.parseLibraryItems(Innertube.browse(LIBRARY_PLAYLISTS))
     }
 
@@ -1089,7 +1137,7 @@ object YtMusicRepository {
         privacy: PlaylistPrivacy,
         videoIds: List<String> = emptyList(),
     ): Result<String> = call("playlist:create") {
-        Innertube.createPlaylist(title, privacy, videoIds = videoIds)
+        return@call NeteaseRepository.createPlaylist(title, privacy, videoIds)
     }
 
     /**
@@ -1102,14 +1150,14 @@ object YtMusicRepository {
         playlistId: String,
         videoIds: List<String>,
     ): Result<Map<String, String>> =
-        call("playlist:add") { Innertube.addToPlaylist(playlistId, videoIds) }
+        call("playlist:add") { NeteaseRepository.addToPlaylist(playlistId, videoIds) }
 
     /** [entries] are (setVideoId, videoId) pairs — see [Song.setVideoId]. */
     suspend fun removeFromPlaylist(
         playlistId: String,
         entries: List<Pair<String, String>>,
     ): Result<Unit> = call("playlist:remove") {
-        Innertube.removeFromPlaylist(playlistId, entries)
+        return@call NeteaseRepository.removeFromPlaylist(playlistId, entries)
     }
 
     /**
@@ -1124,6 +1172,7 @@ object YtMusicRepository {
      * name, rather than offering to reorder something it can't.
      */
     suspend fun playlistEntries(browseId: String): Result<List<Song>> = call("entries:$browseId") {
+        return@call NeteaseRepository.playlistEntries(browseId)
         val out = LinkedHashMap<String, Song>()
         var response = Innertube.browse(browseId)
         var page = 1
@@ -1152,6 +1201,7 @@ object YtMusicRepository {
         current: List<String>,
         target: List<String>,
     ): Result<Unit> = call("playlist:reorder") {
+        return@call NeteaseRepository.reorderPlaylist()
         playlistMoves(current, target).chunked(MOVE_BATCH).forEach { batch ->
             Innertube.movePlaylistItems(playlistId, batch)
         }
@@ -1160,10 +1210,10 @@ object YtMusicRepository {
     private const val MOVE_BATCH = 50
 
     suspend fun renamePlaylist(playlistId: String, title: String): Result<Unit> =
-        call("playlist:rename") { Innertube.renamePlaylist(playlistId, title) }
+        call("playlist:rename") { NeteaseRepository.renamePlaylist(playlistId, title) }
 
     suspend fun deletePlaylist(playlistId: String): Result<Unit> =
-        call("playlist:delete") { Innertube.deletePlaylist(playlistId) }
+        call("playlist:delete") { NeteaseRepository.deletePlaylist(playlistId) }
 
     /**
      * Artist page. The landing page only lists ~5 songs, so the linked
@@ -1172,6 +1222,7 @@ object YtMusicRepository {
      * their complete discography.
      */
     suspend fun artistPage(browseId: String): Result<ArtistPage> = call("artist:$browseId") {
+        return@call NeteaseRepository.artistPage(browseId)
         val page = InnertubeParser.parseArtistPage(Innertube.browse(browseId))
         coroutineScope {
             val fullSongsDeferred = async {
@@ -1210,7 +1261,7 @@ object YtMusicRepository {
      * shelf.
      */
     suspend fun artistLanding(browseId: String): Result<ArtistPage> = call("artistLanding:$browseId") {
-        InnertubeParser.parseArtistPage(Innertube.browse(browseId))
+        return@call NeteaseRepository.artistPage(browseId)
     }
 
     /**
@@ -1219,6 +1270,7 @@ object YtMusicRepository {
      * built for the listener rather than picked by them.
      */
     suspend fun watchQueue(target: WatchTarget): Result<List<Song>> = call("watch:${target.playlistId}") {
+        return@call NeteaseRepository.allSongs(target.playlistId)
         InnertubeParser.parseWatchQueue(
             Innertube.nextPlaylist(target.playlistId, target.videoId, target.params),
         ).filterNot { it.isVideo }
@@ -1233,6 +1285,7 @@ object YtMusicRepository {
      * own video-to-audio step still covers it.
      */
     suspend fun playlistAsAudio(playlistId: String): Result<List<Song>> = call("watchAudio:$playlistId") {
+        return@call NeteaseRepository.allSongs(playlistId)
         val response = Innertube.nextPlaylist(playlistId)
         val songs = InnertubeParser.parseWatchQueue(response, preferAudio = true)
         val (pairs, audioPairs) = InnertubeParser.watchQueuePairs(response)
@@ -1247,6 +1300,7 @@ object YtMusicRepository {
      * that shelf's More opens, and it answers in one request.
      */
     suspend fun mixedForYou(): Result<List<ShelfItem>> = call("mixedForYou") {
+        return@call NeteaseRepository.mixedForYou()
         if (Innertube.cookie == null) return@call emptyList()
         InnertubeParser.parseTwoRowItemsDeep(Innertube.browse("FEmusic_mixed_for_you"))
     }
@@ -1263,6 +1317,7 @@ object YtMusicRepository {
      * it, that card's own title stands in.
      */
     suspend fun mixedForYouKeyed(): Result<List<KeyedMix>> = call("mixedForYouKeyed") {
+        return@call NeteaseRepository.mixedForYouKeyed()
         if (Innertube.cookie == null) return@call emptyList()
         coroutineScope {
             val shown = async {
@@ -1299,6 +1354,7 @@ object YtMusicRepository {
      * [recentlyPlayed] ever sees a stale copy.
      */
     suspend fun recentHistory(): Result<List<Song>> = call("history:recent") {
+        return@call NeteaseRepository.history()
         if (Innertube.cookie == null) return@call emptyList()
         val memo = historyMemo
         if (memo != null && memo.cookie == Innertube.cookie &&

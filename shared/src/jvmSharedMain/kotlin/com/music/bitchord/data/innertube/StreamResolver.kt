@@ -5,6 +5,9 @@ import com.music.bitchord.data.TrackLog
 import com.music.bitchord.data.Http
 import com.music.bitchord.data.NerdStats
 import kotlinx.coroutines.CancellationException
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.longOrNull
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Deferred
@@ -61,6 +64,24 @@ object StreamResolver {
     /** The bitrate ceiling in force — the phone's quality setting for the connection it is on. */
     @Volatile
     var maxKbps: () -> Int = { Int.MAX_VALUE }
+
+    /** Whether the NetEase source is switched on; official NetEase audio is not used when it is off. */
+    @Volatile
+    var neteaseEnabled: () -> Boolean = { true }
+
+    /** NetEase playback level from the connection's quality ceiling (standard / exhigh / lossless). */
+    @Volatile
+    var neteaseLevel: () -> String = { "exhigh" }
+
+    /** NetEase download level from the pinned download ceiling. */
+    @Volatile
+    var neteaseDownloadLevel: (Int) -> String = { maxKbps ->
+        when {
+            maxKbps <= 128 -> "standard"
+            maxKbps >= Int.MAX_VALUE -> "lossless"
+            else -> "exhigh"
+        }
+    }
 
     /**
      * Whether the listener says their account has YouTube Premium and wants
@@ -275,6 +296,18 @@ object StreamResolver {
      */
     suspend fun resolve(videoId: String): String {
         init
+        if (com.music.bitchord.data.netease.NeteaseRepository.isNeteaseId(videoId)) {
+            if (!neteaseEnabled()) {
+                throw PermanentlyUnplayableException("NetEase source is switched off")
+            }
+            recent[videoId]
+                ?.takeIf { MonotonicClock.nowMs() - it.at < URL_TTL_MS }
+                ?.let { return it.url }
+            val stream = neteaseStream(videoId, neteaseLevel())
+            NerdStats.onStreamPicked(videoId, stream.kbps)
+            remember(videoId, stream.url)
+            return stream.url
+        }
 
         recent[videoId]
             ?.takeIf { MonotonicClock.nowMs() - it.at < URL_TTL_MS }
@@ -596,8 +629,52 @@ object StreamResolver {
     }
 
     /** The headers a media fetch for [url] must carry to match whoever minted it. */
-    fun mediaHeadersFor(url: String): Map<String, String> =
-        InnerTubeXResolver.headersFor(url) ?: PlayerClient.forStreamUrl(url).mediaHeaders()
+    fun mediaHeadersFor(url: String): Map<String, String> {
+        val host = url.toHttpUrlOrNull()?.host.orEmpty()
+        if (host.endsWith("music.126.net") || host.endsWith(".163.com") || host.endsWith("163.com")) {
+            return emptyMap()
+        }
+        return InnerTubeXResolver.headersFor(url) ?: PlayerClient.forStreamUrl(url).mediaHeaders()
+    }
+
+    /** Official NetEase audio fallback used when the LX source is disabled or misses. */
+    private suspend fun neteaseStream(videoId: String, level: String): Stream {
+        val levels = when (level) {
+            "lossless" -> listOf("lossless", "exhigh", "standard")
+            "exhigh" -> listOf("exhigh", "standard")
+            else -> listOf(level)
+        }
+        var lastFailure: Exception? = null
+        for (candidate in levels) {
+            try {
+                return neteaseStreamOnce(videoId, candidate)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                lastFailure = failure
+            }
+        }
+        throw lastFailure ?: IllegalStateException("No NetEase audio URL for $videoId")
+    }
+
+    private suspend fun neteaseStreamOnce(videoId: String, level: String): Stream {
+        val raw = com.music.bitchord.data.netease.NeteaseService.gateway().songUrl(videoId, level)
+        val audio = com.music.bitchord.data.netease.NeteaseParsing.audioStream(raw)
+            ?: error("No NetEase audio URL for $videoId")
+        if (audio.preview) {
+            throw java.io.IOException(
+                "NetEase returned only a trial/preview clip for $videoId (VIP); refusing to play 30s preview",
+            )
+        }
+        val type = audio.type
+        val br = audio.kbps ?: 128
+        val mime = when {
+            type.contains("flac") -> "audio/flac"
+            type.contains("m4a") || type.contains("mp4") -> "audio/mp4"
+            else -> "audio/mpeg"
+        }
+        return Stream(audio.url, br, mime)
+    }
 
     private const val INNERTUBEX_ATTEMPTS = 3
 
@@ -636,12 +713,19 @@ object StreamResolver {
         val downloadExtension: String
             get() = when {
                 "mp4" in mimeType || "m4a" in mimeType -> "m4a"
+                "flac" in mimeType -> "flac"
+                "mpeg" in mimeType || "mp3" in mimeType -> "mp3"
                 else -> "webm"
             }
 
         /** What the media store should be told this file is. */
         val downloadMimeType: String
-            get() = if (downloadExtension == "m4a") "audio/mp4" else "audio/webm"
+            get() = when (downloadExtension) {
+                "m4a" -> "audio/mp4"
+                "flac" -> "audio/flac"
+                "mp3" -> "audio/mpeg"
+                else -> "audio/webm"
+            }
     }
 
     /**
@@ -695,6 +779,12 @@ object StreamResolver {
         maxKbps: Int,
         requireM4a: Boolean = false,
     ): Stream {
+        if (com.music.bitchord.data.netease.NeteaseRepository.isNeteaseId(videoId)) {
+            if (!neteaseEnabled()) {
+                throw PermanentlyUnplayableException("NetEase source is switched off")
+            }
+            return neteaseStream(videoId, neteaseDownloadLevel(maxKbps))
+        }
         val stream = downloadStream(videoId, maxKbps, requireM4a)
         val allowed = if (requireM4a) setOf("m4a") else setOf("m4a", "webm")
         check(stream.downloadExtension in allowed) {
