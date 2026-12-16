@@ -6,6 +6,7 @@ import com.music.bitchord.data.model.SearchFilter
 import com.music.bitchord.data.model.SearchResult
 import com.music.bitchord.data.model.QueueTier
 import com.music.bitchord.data.model.Song
+import com.music.bitchord.data.sources.SourceKind
 import com.music.bitchord.data.sources.SourceRegistry
 import com.music.bitchord.data.sources.TrackMatcher
 import com.music.bitchord.playback.QueueCoordinator.asQueueEntry
@@ -76,11 +77,22 @@ fun autoplayQueueNeedsRefresh(
     currentIndex == itemCount - 1
 
 /**
- * Finds the YouTube id that should seed AutoPlay for a song. Module tracks do not
- * carry YouTube ids, so they are matched on YouTube before the radio request.
+ * Finds the catalogue id that should seed AutoPlay for a song. Source-backed tracks
+ * (such as LX Music rows) do not carry a NetEase id, so they are matched in the active
+ * catalogue before the radio request; ordinary NetEase numeric ids are already seeds.
  */
 suspend fun youtubeSeedFor(song: Song): String? {
-    if (SourceRegistry.parseTrackKey(song.videoId) == null) return song.videoId
+    val sourceKey = SourceRegistry.parseTrackKey(song.videoId)
+    if (sourceKey == null) return song.videoId
+    // LX Music / NetEase source rows already carry the NetEase track id after the
+    // config prefix. Use it directly; a text search can pick a different song as the
+    // station seed (or find nothing) for VIP/alternate-title rows.
+    val (configId, trackId) = sourceKey
+    val kind = SourceRegistry.config(configId)?.kind
+    if (kind == SourceKind.LX_MUSIC || kind == SourceKind.NETEASE) {
+        val numeric = trackId.substringAfterLast("::").takeIf { it.isNotEmpty() && it.all(Char::isDigit) }
+        if (numeric != null) return numeric
+    }
     val target = TrackMatcher.targetOf(song)
     val query = TrackMatcher.queries(target).firstOrNull() ?: return null
     return YtMusicRepository.search(query, SearchFilter.SONGS)
@@ -90,6 +102,16 @@ suspend fun youtubeSeedFor(song: Song): String? {
         ?.let { TrackMatcher.best(it, target) }
         ?.videoId
 }
+
+/** Adds the station and queue-origin context to one AutoPlay suggestion without losing its own release identity. */
+internal fun Song.asAutoplaySuggestion(seedSong: Song): Song = copy(
+    radioName = seedSong.radioName,
+    // Queue-origin label comes from the station; keep the candidate's own
+    // album/source id (NetEase rows store their album there) so actions on
+    // an AutoPlay suggestion still open the right release.
+    playbackSource = playbackSource ?: seedSong.playbackSource,
+    playbackSourceType = playbackSourceType ?: seedSong.playbackSourceType,
+)
 
 /**
  * Loads, de-duplicates and resolves one AutoPlay batch. The playback service is
@@ -109,12 +131,7 @@ suspend fun loadAutoplayTracks(
     val extra = QueueBuilder.extend(existing, related, limit, preferVideos = videos)
     if (extra.isEmpty()) return Result.success(emptyList())
 
-    return Result.success(extra.map {
-        it.copy(
-            radioName = seedSong.radioName,
-            playbackSource = seedSong.playbackSource,
-            playbackSourceType = seedSong.playbackSourceType,
-            playbackSourceId = seedSong.playbackSourceId,
-        ).asQueueEntry(QueueTier.AUTOPLAY)
-    })
+    return Result.success(
+        extra.map { it.asAutoplaySuggestion(seedSong).asQueueEntry(QueueTier.AUTOPLAY) },
+    )
 }
