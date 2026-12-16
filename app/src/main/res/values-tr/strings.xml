@@ -1664,4 +1664,39 @@
     <string name="disable_artist_video_subtitle">Sanatçı sayfalarında ve Ana sayfadaki en iyi seçimlerde döngü videosu yerine sabit fotoğraf gösterir</string>
     <string name="keep_screen_on">Ekranı açık tut</string>
     <string name="keep_screen_on_subtitle">Şimdi Çalıyor açıkken ekranı açık tutar; cihazınızın ekran zaman aşımı değişmez</string>
+    <!-- WebDAV backup (WebDavBackupScreen) -->
+    <string name="webdav_backup_title">WebDAV backup</string>
+    <string name="webdav_backup_row_subtitle">Back up to your own WebDAV server</string>
+    <string name="webdav_backup_editor_description">Folder URL and sign-in for automatic backups. The folder is created if it doesn\'t exist.</string>
+    <string name="webdav_backup_url_hint">https://dav.example.com/remote.php/dav/files/me/BitChord</string>
+    <string name="webdav_backup_on">On</string>
+    <string name="webdav_auto_off">Auto off</string>
+    <string name="webdav_backup_failed_short">Failed</string>
+    <string name="webdav_server_title">WebDAV server</string>
+    <string name="webdav_server_not_set">No server configured</string>
+    <string name="webdav_set_up">Set up</string>
+    <string name="webdav_edit">Edit</string>
+    <string name="webdav_last_backup">Last backup</string>
+    <string name="webdav_backup_uploading">Backing up…</string>
+    <string name="webdav_restore_downloading">Downloading backup…</string>
+    <string name="webdav_backed_up_done">Backed up just now</string>
+    <string name="webdav_restore_done">Restored %1$s</string>
+    <string name="webdav_sync_failed">Backup failed: %1$s</string>
+    <string name="webdav_restore_failed">Restore failed: %1$s</string>
+    <string name="webdav_backup_now">Back up now</string>
+    <string name="webdav_auto_title">Automatic backup</string>
+    <string name="webdav_auto_subtitle">Silently backs up when you leave the app, and once a day</string>
+    <string name="webdav_auto_footer">Automatic backups run in the background over any network. Leaving the app queues one immediately; unchanged data is skipped.</string>
+    <string name="webdav_restore_title">Restore from WebDAV</string>
+    <string name="webdav_restore_subtitle">Replace this phone\'s settings and listening history with the backup</string>
+    <string name="webdav_restore_action">Restore</string>
+    <string name="webdav_restore_confirm_title">Restore from WebDAV?</string>
+    <string name="webdav_restore_confirm_body">This phone\'s settings and listening history are replaced by the backup on your WebDAV server. Sign-ins aren\'t included. This can\'t be undone.</string>
+    <string name="webdav_disconnect_title">Remove WebDAV server</string>
+    <string name="webdav_disconnect_action">Remove</string>
+    <string name="webdav_disconnect_footer">Forgets the server and password on this phone. The backup file on the server is kept.</string>
+    <string name="webdav_disconnect_confirm_title">Remove WebDAV server?</string>
+    <string name="webdav_disconnect_confirm_body">Automatic backup stops and the server, username and password are forgotten on this phone. The backup file already on the server is kept.</string>
+    <string name="webdav_backup_footer">Saves settings and Replay listening history to bitchord-backup/bitchord-backup.json.gz in your WebDAV folder, keeping a daily copy for the last 7 days and a weekly copy for the last month. Sign-ins and passwords are never included.</string>
+
 </resources>

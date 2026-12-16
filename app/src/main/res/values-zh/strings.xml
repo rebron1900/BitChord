@@ -1678,4 +1678,39 @@
     <string name="disable_artist_video_subtitle">在艺人页面和首页精选推荐中显示静态照片，而不是循环视频</string>
     <string name="keep_screen_on">保持屏幕常亮</string>
     <string name="keep_screen_on_subtitle">打开“正在播放”时保持屏幕常亮；设备的息屏时间不变</string>
+    <!-- WebDAV backup (WebDavBackupScreen) -->
+    <string name="webdav_backup_title">WebDAV 备份</string>
+    <string name="webdav_backup_row_subtitle">备份到你自己的 WebDAV 服务器</string>
+    <string name="webdav_backup_editor_description">自动备份使用的基础 URL 和登录信息。备份保存在该地址下的 bitchord-backup/ 文件夹里，文件夹不存在时会自动创建。</string>
+    <string name="webdav_backup_url_hint">https://dav.example.com/remote.php/dav/files/me/BitChord</string>
+    <string name="webdav_backup_on">已开启</string>
+    <string name="webdav_auto_off">自动关闭</string>
+    <string name="webdav_backup_failed_short">失败</string>
+    <string name="webdav_server_title">WebDAV 服务器</string>
+    <string name="webdav_server_not_set">尚未配置服务器</string>
+    <string name="webdav_set_up">设置</string>
+    <string name="webdav_edit">编辑</string>
+    <string name="webdav_last_backup">上次备份</string>
+    <string name="webdav_backup_uploading">正在备份…</string>
+    <string name="webdav_restore_downloading">正在下载备份…</string>
+    <string name="webdav_backed_up_done">刚刚完成备份</string>
+    <string name="webdav_restore_done">已恢复 %1$s</string>
+    <string name="webdav_sync_failed">备份失败：%1$s</string>
+    <string name="webdav_restore_failed">恢复失败：%1$s</string>
+    <string name="webdav_backup_now">立即备份</string>
+    <string name="webdav_auto_title">自动备份</string>
+    <string name="webdav_auto_subtitle">退出应用时静默备份，并且每天备份一次</string>
+    <string name="webdav_auto_footer">自动备份在后台通过网络运行。离开应用会立即排队一次；数据没有变化时会跳过。</string>
+    <string name="webdav_restore_title">从 WebDAV 恢复</string>
+    <string name="webdav_restore_subtitle">用备份替换这台手机的设置和听歌记录</string>
+    <string name="webdav_restore_action">恢复</string>
+    <string name="webdav_restore_confirm_title">要从 WebDAV 恢复吗？</string>
+    <string name="webdav_restore_confirm_body">这台手机的设置和听歌记录会被 WebDAV 服务器上的备份替换。登录凭据不包含在内，且无法撤销。</string>
+    <string name="webdav_disconnect_title">移除 WebDAV 服务器</string>
+    <string name="webdav_disconnect_action">移除</string>
+    <string name="webdav_disconnect_footer">会忘记这台手机上的服务器和密码，服务器上的备份文件会保留。</string>
+    <string name="webdav_disconnect_confirm_title">移除 WebDAV 服务器？</string>
+    <string name="webdav_disconnect_confirm_body">自动备份会停止，这台手机上的服务器、用户名和密码会被清除，服务器上已有的备份文件会保留。</string>
+    <string name="webdav_backup_footer">将设置和 Replay 听歌记录保存为 WebDAV 文件夹里的 bitchord-backup/bitchord-backup.json.gz，并保留最近 7 天每天一份、最近一个月每周一份的历史副本。不会包含登录凭据和密码。</string>
+
 </resources>

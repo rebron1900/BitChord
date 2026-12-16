@@ -34,6 +34,9 @@ sealed interface AppRoute {
     /** Google Drive backup → which device this phone backs up or restores as. */
     data object DriveDevices : AppRoute
 
+    /** Settings → Backup and Restore → WebDAV backup. */
+    data object WebDavBackup : AppRoute
+
     /** A Library shelf's "Show all" — its own cards laid out again as a grid. */
     data class LibraryShowAll(val shelf: HomeShelf) : AppRoute
 

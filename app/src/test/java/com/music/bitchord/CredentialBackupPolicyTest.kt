@@ -18,6 +18,7 @@ class CredentialBackupPolicyTest {
         "bitchord_listen_together.xml",
         "bitchord_party_secret.xml",
         "bitchord_party_secret_plain.xml",
+        "bitchord_webdav_backup.xml",
     )
 
     @Test

@@ -12,6 +12,7 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.decodeFromStream
 import kotlinx.serialization.json.encodeToStream
+import kotlinx.serialization.encodeToString
 import java.io.InputStream
 import java.io.OutputStream
 import java.time.Instant
@@ -88,18 +89,35 @@ object Backup {
      */
     @OptIn(ExperimentalSerializationApi::class)
     suspend fun writeTo(out: OutputStream, pretty: Boolean): Int = withContext(Dispatchers.IO) {
-        val buckets = ListeningStats.exportAll()
-        val file = BackupFile(
-            versionName = BuildConfig.VERSION_NAME,
-            exportedAt = Instant.now().toString(),
-            settings = AppSettings.exportPrefs().mapNotNull { (key, value) ->
-                PrefValue.of(value)?.let { key to it }
-            }.toMap(),
-            listening = buckets,
-        )
+        val file = snapshot(Instant.now())
         (if (pretty) json else compactJson).encodeToStream(BackupFile.serializer(), file, out)
         out.flush()
-        buckets.size
+        file.listening.size
+    }
+
+    /**
+     * The same backup as [writeTo], held in memory: what WebDAV backup uploads
+     * and what its change check hashes. [exportedAt] is injectable so the
+     * content check can serialize the same data twice and get identical bytes.
+     */
+    @OptIn(ExperimentalSerializationApi::class)
+    suspend fun toBytes(pretty: Boolean = false, exportedAt: Instant = Instant.now()): ByteArray =
+        withContext(Dispatchers.IO) {
+            val file = snapshot(exportedAt)
+            val text = (if (pretty) json else compactJson).encodeToString(BackupFile.serializer(), file)
+            text.toByteArray(Charsets.UTF_8)
+        }
+
+    private suspend fun snapshot(exportedAt: Instant): BackupFile {
+        val buckets = ListeningStats.exportAll().sortedBy { it.month }
+        return BackupFile(
+            versionName = BuildConfig.VERSION_NAME,
+            exportedAt = exportedAt.toString(),
+            settings = AppSettings.exportPrefs().mapNotNull { (key, value) ->
+                PrefValue.of(value)?.let { key to it }
+            }.toList().sortedBy { it.first }.toMap(),
+            listening = buckets,
+        )
     }
 
     /**
