@@ -75,6 +75,14 @@ object AppUpdateChecker {
     @Volatile
     private var activeCall: Call? = null
 
+    /**
+     * Fork build: updates are disabled. This APK is built and signed locally,
+     * so an upstream GitHub release is never a valid update for it (the
+     * installer would reject it for a signature mismatch) and the update
+     * popup/icon would only point at a package that cannot be installed.
+     */
+    private const val UPDATE_CHECK_ENABLED = false
+
     private const val LATEST_RELEASE_URL =
         "https://api.github.com/repos/kushagrasinghx/BitChord/releases/latest"
 
@@ -98,7 +106,8 @@ object AppUpdateChecker {
     @Volatile
     private var downloadCancelled = false
 
-    suspend fun check() = withContext(Dispatchers.IO) {
+    suspend fun check(): Unit = withContext(Dispatchers.IO) {
+        if (!UPDATE_CHECK_ENABLED) return@withContext
         runCatching {
             val request = Request.Builder().url(LATEST_RELEASE_URL).build()
             val body = Http.client.newCall(request).execute().use { response ->
