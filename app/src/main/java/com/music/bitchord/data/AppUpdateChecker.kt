@@ -78,15 +78,15 @@ object AppUpdateChecker {
     private var activeCall: Call? = null
 
     /**
-     * Fork build: updates are disabled. This APK is built and signed locally,
-     * so an upstream GitHub release is never a valid update for it (the
-     * installer would reject it for a signature mismatch) and the update
-     * popup/icon would only point at a package that cannot be installed.
+     * Fork build: updates come from the fork's own GitHub releases, which are
+     * built and signed by its CI workflow with the same key as the installed
+     * fork APK. The upstream project's releases are deliberately ignored: they
+     * carry a different signing key and none of our fork changes.
      */
-    private const val UPDATE_CHECK_ENABLED = false
+    private const val UPDATE_CHECK_ENABLED = true
 
     private const val RELEASES_URL =
-        "https://api.github.com/repos/kushagrasinghx/BitChord/releases"
+        "https://api.github.com/repos/rebron1900/BitChord/releases"
     private const val LATEST_RELEASE_URL = "$RELEASES_URL/latest"
     /** Newest first; how far back the TV app looks for the last release that shipped it. */
     private const val RECENT_RELEASES_URL = "$RELEASES_URL?per_page=30"

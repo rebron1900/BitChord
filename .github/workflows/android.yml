@@ -2,8 +2,15 @@ name: Android Release APK
 
 on:
   push:
-    branches: [main]
+    branches: [feat/currentmusicx-source]
   workflow_dispatch:
+
+concurrency:
+  group: release-apk-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
 
 jobs:
   build-prod-release:
@@ -21,18 +28,34 @@ jobs:
         cache: gradle
 
     - name: Setup Secrets (Keystore & local.properties)
+      env:
+        KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+        KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+        KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+        KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        LASTFM_API_KEY: ${{ secrets.LASTFM_API_KEY }}
+        LASTFM_SECRET: ${{ secrets.LASTFM_SECRET }}
+        LISTEN_TOGETHER_SERVER: ${{ secrets.LISTEN_TOGETHER_SERVER }}
+        ADDON_AUTH_SERVER: ${{ secrets.ADDON_AUTH_SERVER }}
       run: |
-        echo "LASTFM_API_KEY=${{ secrets.LASTFM_API_KEY }}" > local.properties
-        echo "LASTFM_SECRET=${{ secrets.LASTFM_SECRET }}" >> local.properties
-        echo "LISTEN_TOGETHER_SERVER=${{ secrets.LISTEN_TOGETHER_SERVER }}" >> local.properties
-        echo "ADDON_AUTH_SERVER=${{ secrets.ADDON_AUTH_SERVER }}" >> local.properties
+        if [ -z "$KEYSTORE_BASE64" ]; then
+          echo "::error::KEYSTORE_BASE64 secret is missing; refusing to build an unsigned release"
+          exit 1
+        fi
 
-        echo "${{ secrets.KEYSTORE_BASE64 }}" | base64 -d > bitchord-release.jks
+        {
+          echo "LASTFM_API_KEY=$LASTFM_API_KEY"
+          echo "LASTFM_SECRET=$LASTFM_SECRET"
+          echo "LISTEN_TOGETHER_SERVER=$LISTEN_TOGETHER_SERVER"
+          echo "ADDON_AUTH_SERVER=$ADDON_AUTH_SERVER"
+        } > local.properties
+
+        echo "$KEYSTORE_BASE64" | base64 -d > bitchord-release.jks
         {
           echo "storeFile=bitchord-release.jks"
-          echo "storePassword=${{ secrets.KEYSTORE_PASSWORD }}"
-          echo "keyAlias=${{ secrets.KEY_ALIAS }}"
-          echo "keyPassword=${{ secrets.KEY_PASSWORD }}"
+          echo "storePassword=$KEYSTORE_PASSWORD"
+          echo "keyAlias=$KEY_ALIAS"
+          echo "keyPassword=$KEY_PASSWORD"
         } > keystore.properties
 
     - name: Grant execute permission for gradlew
@@ -41,26 +64,65 @@ jobs:
     - name: Build Signed Prod Release APK
       run: ./gradlew assembleProdRelease
 
+    - name: Collect Release Assets
+      id: version
+      run: |
+        VERSION=$(sed -n 's/^extra\["bitchordVersionName"\] = "\(.*\)"/\1/p' build.gradle.kts)
+        if [ -z "$VERSION" ]; then
+          echo "::error::Could not read bitchordVersionName from build.gradle.kts"
+          exit 1
+        fi
+        echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+        if find app/build/outputs/apk/prod/release tv/build/outputs/apk/prod/release \
+          -name '*unsigned*.apk' | grep -q .; then
+          echo "::error::Release build produced an unsigned APK; check signing secrets"
+          exit 1
+        fi
+
+        mkdir -p dist
+        APP_OUT=app/build/outputs/apk/prod/release
+        TV_OUT=tv/build/outputs/apk/prod/release
+
+        cp "$APP_OUT"/*universal*.apk "dist/BitChord-v${VERSION}.apk"
+        for abi in arm64-v8a armeabi-v7a x86_64; do
+          cp "$APP_OUT"/*"_${abi}"*.apk "dist/BitChord-v${VERSION}_${abi}.apk"
+        done
+
+        cp "$TV_OUT"/*universal*.apk "dist/BitChordTV-v${VERSION}.apk"
+        for abi in arm64-v8a armeabi-v7a x86_64; do
+          cp "$TV_OUT"/*"_${abi}"*.apk "dist/BitChordTV-v${VERSION}_${abi}.apk"
+        done
+
+        ls -lh dist
+
     - name: Upload APK Artifact
       uses: actions/upload-artifact@v4
       with:
         name: bitchord-prod-release-signed
-        path: app/build/outputs/apk/prod/release/*.apk
+        path: dist/*.apk
 
-    # Built by the same assembleProdRelease, with the same key. The watch app
-    # only pairs with a phone app signed by the same key, so a prod watch APK
-    # for these phone builds can only come from here, never a local build.
+    # The same assembleProdRelease builds the watch app too, with the same key.
     - name: Upload Wear OS APK Artifact
       uses: actions/upload-artifact@v4
       with:
         name: bitchord-wear-prod-release-signed
         path: wearos/build/outputs/apk/prod/release/*.apk
 
-    # The same assembleProdRelease builds the TV app too, with the same key, so
-    # release TV APKs come from this run instead of a local machine.
-    - name: Upload Android TV APK Artifact
-      uses: actions/upload-artifact@v4
-      with:
-        name: bitchord-tv-prod-release-signed
-        path: tv/build/outputs/apk/prod/release/*.apk
-        if-no-files-found: error
+    - name: Publish GitHub Release
+      env:
+        GH_TOKEN: ${{ github.token }}
+        VERSION: ${{ steps.version.outputs.version }}
+      run: |
+        TAG="v${VERSION}-fork"
+        TITLE="BitChord ${VERSION} (fork)"
+        NOTES="Fork build of BitChord ${VERSION} from ${GITHUB_SHA}."
+        if gh release view "$TAG" >/dev/null 2>&1; then
+          gh release upload "$TAG" dist/*.apk --clobber
+        else
+          gh release create "$TAG" dist/*.apk \
+            --target "$GITHUB_SHA" \
+            --title "$TITLE" \
+            --notes "$NOTES" \
+            --latest
+        fi
