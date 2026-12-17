@@ -211,6 +211,8 @@ fun SettingsScreen(
     onSources: () -> Unit,
     onListenTogether: () -> Unit,
     onWearOs: () -> Unit,
+    /** Opens [ConnectScreen]: the BitChord desktop app on the same network. */
+    onConnect: () -> Unit = {},
     onSpotifyCanvasAuth: () -> Unit,
     onAppLanguage: () -> Unit,
     onEditSignatureApi: () -> Unit,
@@ -278,6 +280,7 @@ fun SettingsScreen(
     val proxyHost by AppSettings.proxyHost.collectAsStateWithLifecycle()
     val proxyPort by AppSettings.proxyPort.collectAsStateWithLifecycle()
     val fullBleedArtwork by AppSettings.fullBleedArtwork.collectAsStateWithLifecycle()
+    val portraitCoverArt by AppSettings.portraitCoverArt.collectAsStateWithLifecycle()
     val fullBleedDetailArtwork by AppSettings.fullBleedDetailArtwork.collectAsStateWithLifecycle()
     val showTotalDuration by AppSettings.showTotalDuration.collectAsStateWithLifecycle()
     val playerTheme by AppSettings.playerTheme.collectAsStateWithLifecycle()
@@ -529,6 +532,12 @@ fun SettingsScreen(
                         badge = party.members.size.takeIf { party.inParty && it > 1 }?.toString(),
                         onClick = onListenTogether,
                     )
+                }
+                // The other way to play with another device: your own PC, on
+                // the same network, as Spotify Connect does it.
+                val connectTitle = stringResource(R.string.connect_to_pc)
+                row(connectTitle, "pc", "desktop", "computer", "laptop", "devices", "connect", "transfer") {
+                    ConnectSettingsRow(onClick = onConnect)
                 }
             }
 
@@ -1380,6 +1389,19 @@ fun SettingsScreen(
                         },
                         onClick = { AppSettings.setFullBleedArtwork(!fullBleedArtwork) },
                     )
+                }
+                // Qualifies the full-screen cover rather than standing on its
+                // own, so one line under it and only while it is on: a card
+                // sleeve has no banner to reshape.
+                if (fullBleedArtwork) {
+                    val portraitCoverArtTitle = stringResource(R.string.portrait_cover_art)
+                    row(portraitCoverArtTitle, "4:3", "3:4", "portrait", "artwork", "cover", divided = false) {
+                        SettingsSubRow(
+                            title = portraitCoverArtTitle,
+                            checked = portraitCoverArt,
+                            onCheckedChange = AppSettings::setPortraitCoverArt,
+                        )
+                    }
                 }
             }
             // Listed at every width: the page itself keeps the framed sleeve
