@@ -84,14 +84,14 @@ jobs:
         APP_OUT=app/build/outputs/apk/prod/release
         TV_OUT=tv/build/outputs/apk/prod/release
 
-        cp "$APP_OUT"/*universal*.apk "dist/BitChord-v${VERSION}.apk"
+        cp "$APP_OUT"/app-prod-universal-release.apk "dist/BitChord-v${VERSION}.apk"
         for abi in arm64-v8a armeabi-v7a x86_64; do
-          cp "$APP_OUT"/*"_${abi}"*.apk "dist/BitChord-v${VERSION}_${abi}.apk"
+          cp "$APP_OUT"/"app-prod-${abi}-release.apk" "dist/BitChord-v${VERSION}_${abi}.apk"
         done
 
-        cp "$TV_OUT"/*universal*.apk "dist/BitChordTV-v${VERSION}.apk"
+        cp "$TV_OUT"/tv-prod-universal-release.apk "dist/BitChordTV-v${VERSION}.apk"
         for abi in arm64-v8a armeabi-v7a x86_64; do
-          cp "$TV_OUT"/*"_${abi}"*.apk "dist/BitChordTV-v${VERSION}_${abi}.apk"
+          cp "$TV_OUT"/"tv-prod-${abi}-release.apk" "dist/BitChordTV-v${VERSION}_${abi}.apk"
         done
 
         ls -lh dist
