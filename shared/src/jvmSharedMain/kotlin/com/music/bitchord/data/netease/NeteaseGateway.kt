@@ -44,6 +44,8 @@ class NeteaseGateway(val transport: NeteaseTransport) {
     private fun params(vararg values: Pair<String, JsonElement>) = JsonObject(values.toMap())
     private fun data(vararg values: Pair<String, String>) =
         JsonObject(values.associate { it.first to JsonPrimitive(it.second) })
+    private fun idArrayJson(id: String): String =
+        JsonArray(listOf(id.toLongOrNull()?.let(::JsonPrimitive) ?: JsonPrimitive(id))).toString()
 
     private suspend fun official(
         path: String,
@@ -194,14 +196,28 @@ class NeteaseGateway(val transport: NeteaseTransport) {
 
     /** Logs in from a pasted `MUSIC_U` cookie header (useful where QR/phone is unavailable). */
     suspend fun cookieLogin(cookieHeader: String): NeteaseProfile {
-        sessions.importCookies(cookieHeader)
+        val cookies = NeteaseSessionStore.parseCookies(cookieHeader)
         val expected = sessions.snapshot()
-        val account = account() ?: throw NeteaseException(
+        val response = transport.request(
+            "/api/w/nuser/account/get",
+            encoding = NeteaseEncoding.WEB,
+            session = expected,
+            cookieOverride = cookies,
+            saveCookies = false,
+        )
+        val code = response.body.int("code")
+        if (code in setOf(301, 401) || (code == 200 && response.body["account"] == JsonNull && response.body["profile"] == JsonNull)) {
+            throw NeteaseException("NetEase cookie expired or invalid", code, NeteaseException.Kind.AUTH_REQUIRED)
+        }
+        if (code != 200) {
+            throw NeteaseException("NetEase account HTTP code $code", code, NeteaseException.Kind.SERVER)
+        }
+        val profile = parseProfile(response.body) ?: throw NeteaseException(
             "NetEase cookie has no profile", kind = NeteaseException.Kind.PARSE,
         )
-        // Persist the resolved profile against the imported cookie.
-        sessions.login(expected.credential.cookies, account, expected)
-        return account
+        currentCoroutineContext().ensureActive()
+        sessions.login(cookies + response.cookies, profile, expected)
+        return profile
     }
 
     suspend fun refreshLogin(): Boolean {
@@ -445,7 +461,7 @@ class NeteaseGateway(val transport: NeteaseTransport) {
             if (subscribed) "/api/artist/sub" else "/api/artist/unsub",
             buildJsonObject {
                 put("artistId", artistId)
-                put("artistIds", "[$artistId]")
+                put("artistIds", idArrayJson(artistId))
             },
             web = true,
             authenticated = true,
@@ -494,7 +510,7 @@ class NeteaseGateway(val transport: NeteaseTransport) {
         val raw = official(
             "/api/song/enhance/player/url/v1",
             buildJsonObject {
-                put("ids", "[$id]")
+                put("ids", idArrayJson(id))
                 put("level", level)
                 put("encodeType", if (level in setOf("lossless", "hires", "jymaster", "sky")) "flac" else "mp3")
             },
@@ -562,7 +578,7 @@ class NeteaseGateway(val transport: NeteaseTransport) {
         official("/api/playlist/update/name", data("id" to id, "name" to name), authenticated = true)
 
     suspend fun deletePlaylist(id: String): JsonObject =
-        official("/api/playlist/remove", data("ids" to "[$id]"), web = true, authenticated = true)
+        official("/api/playlist/remove", data("ids" to idArrayJson(id)), web = true, authenticated = true)
 
     suspend fun subscribePlaylist(id: String, subscribe: Boolean): JsonObject =
         official(

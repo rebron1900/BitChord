@@ -189,16 +189,7 @@ class NeteaseSessionStore(
 
     /** Parses a raw `Cookie` header (at least `MUSIC_U=...`) for the paste-cookie login path. */
     suspend fun importCookies(rawCookie: String) {
-        val cleaned = rawCookie.replace("\r", "").replace("\n", "")
-            .trim().removePrefix("Cookie:").removePrefix("cookie:")
-        val cookies = cleaned.split(';')
-            .mapNotNull { part ->
-                val index = part.indexOf('=')
-                if (index <= 0) null else part.substring(0, index).trim() to part.substring(index + 1).trim()
-            }
-            .filter { (name, value) -> name.isNotBlank() && value.isNotBlank() }
-            .toMap()
-        require(!cookies["MUSIC_U"].isNullOrBlank()) { "Cookie 中缺少 MUSIC_U" }
+        val cookies = parseCookies(rawCookie)
         val expected = snapshot()
         withContext(Dispatchers.IO) {
             mutex.withLock {
@@ -208,6 +199,22 @@ class NeteaseSessionStore(
                 current = record
                 publish(state.value.revision + 1)
             }
+        }
+    }
+
+    companion object {
+        internal fun parseCookies(rawCookie: String): Map<String, String> {
+            val cleaned = rawCookie.replace("\r", "").replace("\n", "")
+                .trim().removePrefix("Cookie:").removePrefix("cookie:")
+            val cookies = cleaned.split(';')
+                .mapNotNull { part ->
+                    val index = part.indexOf('=')
+                    if (index <= 0) null else part.substring(0, index).trim() to part.substring(index + 1).trim()
+                }
+                .filter { (name, value) -> name.isNotBlank() && value.isNotBlank() }
+                .toMap()
+            require(!cookies["MUSIC_U"].isNullOrBlank()) { "Cookie 中缺少 MUSIC_U" }
+            return cookies
         }
     }
 }

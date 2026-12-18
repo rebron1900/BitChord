@@ -62,30 +62,35 @@ class LxMusicSource(
             val song = runCatching { YtMusicRepository.trackLinks(id).getOrThrow() }
                 .getOrElse { Song(videoId = id, title = "", artist = "", thumbnailUrl = null) }
             try {
-                val resolved = store.resolve(song, request, excludeIds = emptySet())
-                val format = StreamFormat(
-                    codec = lxQualityFormat(resolved.quality),
-                    kbps = lxQualityKbps(resolved.quality),
-                    kbpsInferred = resolved.quality in setOf("128k", "320k"),
-                )
-                ProxyRouter.rememberStreamHost(config.id, resolved.url)
-                val stream = SourceStream(
-                    url = resolved.url,
-                    format = format,
-                    durationSec = TrackMatcher.secondsOf(song.durationText),
-                )
-                // A script asked for a VIP song can silently hand back NetEase's
-                // 30-second preview under a full-length row. Check the file's
-                // advertised size before treating it as the full track.
-                val expectedSec = stream.durationSec
-                if (expectedSec != null && expectedSec > 45) {
-                    val bytes = StreamLengthProbe.bytesOf(stream)
-                    if (bytes != null && StreamLengthProbe.tooShort(bytes, format, expectedSec, 15)) {
-                        TrackLog.w("BitChord", "LX source returned a short/preview clip for $id (${bytes / 1024}kB vs ${expectedSec}s); trying fallback")
-                        return@withContext null
+                val excluded = mutableSetOf<String>()
+                while (true) {
+                    val resolved = store.resolve(song, request, excludeIds = excluded)
+                    val format = StreamFormat(
+                        codec = lxQualityFormat(resolved.quality),
+                        kbps = lxQualityKbps(resolved.quality),
+                        kbpsInferred = resolved.quality in setOf("128k", "320k"),
+                    )
+                    val stream = SourceStream(
+                        url = resolved.url,
+                        format = format,
+                        durationSec = TrackMatcher.secondsOf(song.durationText),
+                    )
+                    // A script asked for a VIP song can silently hand back NetEase's
+                    // 30-second preview under a full-length row. Check the file's
+                    // advertised size before treating it as the full track; if it is
+                    // too short, exclude this script and try the next enabled one.
+                    val expectedSec = stream.durationSec
+                    if (expectedSec != null && expectedSec > 45) {
+                        val bytes = StreamLengthProbe.bytesOf(stream)
+                        if (bytes != null && StreamLengthProbe.tooShort(bytes, format, expectedSec, 15)) {
+                            TrackLog.w("BitChord", "LX source ${resolved.sourceId} returned a short/preview clip for $id (${bytes / 1024}kB vs ${expectedSec}s); trying next LX source")
+                            excluded += resolved.sourceId
+                            continue
+                        }
                     }
+                    ProxyRouter.rememberStreamHost(config.id, resolved.url)
+                    return@withContext stream
                 }
-                stream
             } catch (cancelled: kotlinx.coroutines.CancellationException) {
                 throw cancelled
             } catch (e: LxSourceException) {

@@ -56,9 +56,9 @@ class WebDavBackupApiTest {
     @Test
     fun upload_putsLatestAndDatedSnapshot() = runBlocking {
         MockWebServer().use { server ->
-            server.enqueue(MockResponse().setResponseCode(405)) // base folder already exists
-            server.enqueue(MockResponse().setResponseCode(405)) // backup subfolder already exists
-            server.enqueue(MockResponse().setResponseCode(405)) // history subfolder already exists
+            server.enqueue(MockResponse().setResponseCode(207)) // base folder already exists
+            server.enqueue(MockResponse().setResponseCode(207)) // backup subfolder already exists
+            server.enqueue(MockResponse().setResponseCode(207)) // history subfolder already exists
             server.enqueue(MockResponse().setResponseCode(204))
             server.enqueue(MockResponse().setResponseCode(204))
             server.enqueue(MockResponse().setResponseCode(207).setBody(listing("bitchord-backup-2026-12-16.json.gz")))
@@ -69,13 +69,13 @@ class WebDavBackupApiTest {
                     server.url("/dav/backups").toString(), "me", "secret", bytes, LocalDate.of(2026, 12, 16),
                 )
                 val base = server.takeRequest()
-                assertEquals("MKCOL", base.method)
+                assertEquals("PROPFIND", base.method)
                 assertEquals("/dav/backups", base.path)
                 val sub = server.takeRequest()
-                assertEquals("MKCOL", sub.method)
+                assertEquals("PROPFIND", sub.method)
                 assertEquals("/dav/backups/bitchord-backup", sub.path)
                 val hist = server.takeRequest()
-                assertEquals("MKCOL", hist.method)
+                assertEquals("PROPFIND", hist.method)
                 assertEquals("/dav/backups/bitchord-backup/history", hist.path)
                 val put = server.takeRequest()
                 assertEquals("PUT", put.method)
@@ -100,9 +100,9 @@ class WebDavBackupApiTest {
     @Test
     fun upload_prunesSnapshotsOutsideRetention() = runBlocking {
         MockWebServer().use { server ->
-            server.enqueue(MockResponse().setResponseCode(405))
-            server.enqueue(MockResponse().setResponseCode(405))
-            server.enqueue(MockResponse().setResponseCode(405))
+            server.enqueue(MockResponse().setResponseCode(207))
+            server.enqueue(MockResponse().setResponseCode(207))
+            server.enqueue(MockResponse().setResponseCode(207))
             server.enqueue(MockResponse().setResponseCode(204))
             server.enqueue(MockResponse().setResponseCode(204))
             server.enqueue(
@@ -168,8 +168,8 @@ class WebDavBackupApiTest {
     @Test
     fun upload_401_explainsCredentialProblem() = runBlocking {
         MockWebServer().use { server ->
-            server.enqueue(MockResponse().setResponseCode(405))
-            server.enqueue(MockResponse().setResponseCode(405))
+            server.enqueue(MockResponse().setResponseCode(207))
+            server.enqueue(MockResponse().setResponseCode(207))
             server.enqueue(MockResponse().setResponseCode(401))
             server.start()
             try {

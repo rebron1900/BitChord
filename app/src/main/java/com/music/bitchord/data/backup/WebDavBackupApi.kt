@@ -132,9 +132,9 @@ object WebDavBackupApi {
         today: LocalDate = LocalDate.now(),
     ) = withContext(Dispatchers.IO) {
         val base = validatedFolder(folderUrl)
-        ensureFolder(base, username, password)
-        ensureFolder(backupFolderUrl(folderUrl), username, password)
-        ensureFolder(historyFolderUrl(folderUrl), username, password)
+        ensureReachable(base, username, password)
+        ensureReachable(backupFolderUrl(folderUrl), username, password)
+        ensureReachable(historyFolderUrl(folderUrl), username, password)
         put(fileUrl(folderUrl), username, password, bytes)
         put(snapshotUrl(folderUrl, today), username, password, bytes)
         // Housekeeping only: the upload already succeeded, so a listing or
@@ -343,7 +343,19 @@ object WebDavBackupApi {
         GZIPOutputStream(out).use { it.write(bytes) }
     }.toByteArray()
 
-    fun gunzip(bytes: ByteArray): ByteArray = GZIPInputStream(bytes.inputStream()).use { it.readBytes() }
+    fun gunzip(bytes: ByteArray): ByteArray = GZIPInputStream(bytes.inputStream()).use { input ->
+        val out = ByteArrayOutputStream()
+        val buffer = ByteArray(64 * 1024)
+        var total = 0L
+        while (true) {
+            val read = input.read(buffer)
+            if (read < 0) break
+            total += read
+            if (total > MAX_BACKUP_BYTES) throw IOException("That backup is too large to restore")
+            out.write(buffer, 0, read)
+        }
+        out.toByteArray()
+    }
 
     // ---- Plumbing -----------------------------------------------------------
 

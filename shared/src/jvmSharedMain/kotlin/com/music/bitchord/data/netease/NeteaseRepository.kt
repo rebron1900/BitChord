@@ -60,6 +60,9 @@ object NeteaseRepository {
 
     private val gateway: NeteaseGateway get() = NeteaseService.gateway()
 
+    private class DailyIdsSnapshot(val revision: Long, val atMs: Long, val ids: Set<String>)
+    @Volatile private var recentDailyIds: DailyIdsSnapshot? = null
+
     // ---- JSON helpers ----------------------------------------------------
 
     private fun JsonObject.text(key: String) = (get(key) as? JsonPrimitive)?.contentOrNull.orEmpty()
@@ -201,6 +204,13 @@ object NeteaseRepository {
         val dailyResult = runCatching { gateway.daily() }.getOrNull()
         var dailySongs = dailyResult?.let { songsOf(it.array("daily")) }.orEmpty()
         var forYou = dailyResult?.let { songsOf(it.array("forYou")) }.orEmpty()
+        if (dailySongs.isNotEmpty()) {
+            recentDailyIds = DailyIdsSnapshot(
+                revision = gateway.sessions.state.value.revision,
+                atMs = System.currentTimeMillis(),
+                ids = dailySongs.map { it.videoId }.toSet(),
+            )
+        }
         // Logged-out or stale cookies can make daily endpoints return 301/401; fall back to
         // the public personalized endpoints so Home, Quick Picks and recents always have rows.
         if (dailySongs.isEmpty()) dailySongs = publicNewSongs(30)
@@ -265,7 +275,10 @@ object NeteaseRepository {
             // today's Daily Recommendations shelf. If that endpoint shares songs
             // with Daily (logged out, since Daily then falls back to it), fall
             // back to the charts so the row is still different.
-            val dailyIds = runCatching { songsOf(gateway.daily().array("daily")) }
+            val currentRev = gateway.sessions.state.value.revision
+            val now = System.currentTimeMillis()
+            val cached = recentDailyIds?.takeIf { it.revision == currentRev && now - it.atMs < 60_000L }?.ids
+            val dailyIds = cached ?: runCatching { songsOf(gateway.daily().array("daily")) }
                 .getOrDefault(emptyList()).map { it.videoId }.toSet()
             val fresh = publicNewSongs(30).filterNot { it.videoId in dailyIds }
                 .ifEmpty { topChartSongs(30).filterNot { it.videoId in dailyIds } }
