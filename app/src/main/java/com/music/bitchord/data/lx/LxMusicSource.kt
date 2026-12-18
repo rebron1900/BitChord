@@ -63,7 +63,8 @@ class LxMusicSource(
                 .getOrElse { Song(videoId = id, title = "", artist = "", thumbnailUrl = null) }
             try {
                 val excluded = mutableSetOf<String>()
-                while (true) {
+                var accepted: SourceStream? = null
+                while (accepted == null) {
                     val resolved = store.resolve(song, request, excludeIds = excluded)
                     val format = StreamFormat(
                         codec = lxQualityFormat(resolved.quality),
@@ -89,8 +90,9 @@ class LxMusicSource(
                         }
                     }
                     ProxyRouter.rememberStreamHost(config.id, resolved.url)
-                    return@withContext stream
+                    accepted = stream
                 }
+                accepted
             } catch (cancelled: kotlinx.coroutines.CancellationException) {
                 throw cancelled
             } catch (e: LxSourceException) {
