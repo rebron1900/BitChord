@@ -62,7 +62,7 @@ jobs:
       run: chmod +x gradlew
 
     - name: Build Signed Prod Release APK
-      run: ./gradlew assembleProdRelease
+      run: ./gradlew :app:assembleProdRelease
 
     - name: Collect Release Assets
       id: version
@@ -74,7 +74,7 @@ jobs:
         fi
         echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
-        if find app/build/outputs/apk/prod/release tv/build/outputs/apk/prod/release \
+        if find app/build/outputs/apk/prod/release \
           -name '*unsigned*.apk' | grep -q .; then
           echo "::error::Release build produced an unsigned APK; check signing secrets"
           exit 1
@@ -82,16 +82,10 @@ jobs:
 
         mkdir -p dist
         APP_OUT=app/build/outputs/apk/prod/release
-        TV_OUT=tv/build/outputs/apk/prod/release
 
         cp "$APP_OUT"/app-prod-universal-release.apk "dist/BitChord-v${VERSION}.apk"
         for abi in arm64-v8a armeabi-v7a x86_64; do
           cp "$APP_OUT"/"app-prod-${abi}-release.apk" "dist/BitChord-v${VERSION}_${abi}.apk"
-        done
-
-        cp "$TV_OUT"/tv-prod-universal-release.apk "dist/BitChordTV-v${VERSION}.apk"
-        for abi in arm64-v8a armeabi-v7a x86_64; do
-          cp "$TV_OUT"/"tv-prod-${abi}-release.apk" "dist/BitChordTV-v${VERSION}_${abi}.apk"
         done
 
         ls -lh dist
