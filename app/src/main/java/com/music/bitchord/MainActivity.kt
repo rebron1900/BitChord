@@ -1863,7 +1863,21 @@ private fun BitChordApp(
         } else if (controller != null && !refusedByHost()) {
             val request = ++playRequestGeneration
             scope.launch {
-                val songs = TopPicks.queue(pick).getOrNull().orEmpty()
+                var loadingToast: Toast? = null
+                val hintJob = launch {
+                    delay(350L)
+                    if (request == playRequestGeneration) {
+                        loadingToast = Toast.makeText(context, R.string.building_station, Toast.LENGTH_SHORT).also {
+                            it.show()
+                        }
+                    }
+                }
+                val songs = try {
+                    TopPicks.queue(pick).getOrNull().orEmpty()
+                } finally {
+                    hintJob.cancel()
+                    loadingToast?.cancel()
+                }
                 if (request != playRequestGeneration) return@launch
                 val activeController = controller ?: return@launch
                 if (songs.isEmpty()) {

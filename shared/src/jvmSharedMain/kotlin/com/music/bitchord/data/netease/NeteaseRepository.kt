@@ -36,7 +36,10 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
@@ -46,6 +49,7 @@ import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.longOrNull
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * NetEase Cloud Music catalogue adapter for BitChord's existing model contract.
@@ -68,10 +72,22 @@ object NeteaseRepository {
     private const val LIKED_BROWSE = "VLLM"
     private const val LIKED_PREFIX = "ncm-liked"
     private const val MOOD_PLAYLIST_CANDIDATES = 15
-    private const val MOOD_PLAYLISTS_TO_SCORE = 8
-    private const val MOOD_PLAYLIST_MAX_TRACKS = 120
+    private const val MOOD_SEARCH_ENOUGH_CANDIDATES = 6
+    private const val MOOD_PLAYLISTS_TO_SCORE = 4
+    private const val MOOD_PLAYLIST_MAX_TRACKS = 60
+    private const val MOOD_DETAIL_TIMEOUT_MS = 2_500L
     private const val MOOD_QUEUE_LIMIT = 60
+    private const val TASTE_RECENT_LIMIT = 100
+    private const val TASTE_PROFILE_RECENT_LIMIT = 50
+    private const val TASTE_SAMPLE_LIKED_LIMIT = 200
+    private const val TASTE_TIMEOUT_MS = 2_500L
+    private const val TASTE_CACHE_TTL_MS = 10L * 60L * 1000L
+    private const val MOOD_QUEUE_CACHE_TTL_MS = 10L * 60L * 1000L
+    private const val STYLE_LIST_CACHE_TTL_MS = 30L * 60L * 1000L
     private const val NEW_RELEASE_MAX_AGE_MS = 180L * 24L * 60L * 60L * 1000L
+    private const val NEW_RELEASE_TARGET_ARTISTS = 5
+    private const val NEW_RELEASE_TARGET_ALBUMS = 6
+    private const val NEW_RELEASE_TIMEOUT_MS = 2_500L
 
     private inline fun <T> runCatchingCancellable(block: () -> T): Result<T> = try {
         Result.success(block())
@@ -84,7 +100,167 @@ object NeteaseRepository {
     private val gateway: NeteaseGateway get() = NeteaseService.gateway()
 
     private class DailyIdsSnapshot(val revision: Long, val atMs: Long, val ids: Set<String>)
+    private class CachedTasteSnapshot(
+        val uid: Long,
+        val revision: Long,
+        val atMs: Long,
+        val recent: List<Song>,
+        val likedIds: List<Long>,
+        val likedSampleSongs: List<Song>,
+        val daily: List<Song>,
+        val forYou: List<Song>,
+    ) {
+        val likedIdStrings: Set<String> = likedIds.mapTo(HashSet()) { it.toString() }
+        val dailyAndForYou: List<Song> = (daily + forYou).distinctBy { it.videoId }
+        val profile: NeteaseRecommendations.TasteProfile = NeteaseRecommendations.buildTasteProfile(
+            liked = likedSampleSongs,
+            recent = recent.take(TASTE_PROFILE_RECENT_LIMIT),
+            daily = dailyAndForYou,
+        )
+    }
+    private class CachedStyleList(val atMs: Long, val raw: JsonObject)
+    private class CachedMoodQueue(
+        val uid: Long?,
+        val revision: Long,
+        val atMs: Long,
+        val shelves: List<HomeShelf>,
+    )
+
     @Volatile private var recentDailyIds: DailyIdsSnapshot? = null
+    private val cacheStateLock = Any()
+    @Volatile private var lastCacheAccountKey: Pair<Long?, Long>? = null
+    @Volatile private var tasteCache: CachedTasteSnapshot? = null
+    private val tasteCacheMutex = Mutex()
+    @Volatile private var styleListCache: CachedStyleList? = null
+    private val styleListCacheMutex = Mutex()
+    private val moodQueueCache = ConcurrentHashMap<String, CachedMoodQueue>()
+
+    internal fun clearRecommendationCaches() {
+        synchronized(cacheStateLock) {
+            lastCacheAccountKey = null
+            tasteCache = null
+            styleListCache = null
+            moodQueueCache.clear()
+        }
+    }
+
+    internal fun sampleLikedIds(ids: List<Long>): List<Long> = ids.take(TASTE_SAMPLE_LIKED_LIMIT)
+
+    private fun syncCacheAccount(uid: Long?, revision: Long) {
+        val key = uid to revision
+        if (lastCacheAccountKey == key) return
+        synchronized(cacheStateLock) {
+            if (lastCacheAccountKey != key) {
+                tasteCache = null
+                moodQueueCache.clear()
+                lastCacheAccountKey = key
+            }
+        }
+    }
+
+    private suspend fun cachedStyleList(
+        client: NeteaseGateway,
+        nowMs: Long = System.currentTimeMillis(),
+    ): JsonObject? {
+        styleListCache?.takeIf { nowMs - it.atMs < STYLE_LIST_CACHE_TTL_MS }?.let { return it.raw }
+        return styleListCacheMutex.withLock {
+            styleListCache?.takeIf { nowMs - it.atMs < STYLE_LIST_CACHE_TTL_MS }?.let { return@withLock it.raw }
+            val raw = runCatchingCancellable {
+                withTimeoutOrNull(MOOD_DETAIL_TIMEOUT_MS) { client.styleList() }
+            }.getOrNull() ?: return@withLock null
+            if (NeteaseParsing.styleTagRefs(raw).isNotEmpty()) {
+                styleListCache = CachedStyleList(nowMs, raw)
+            }
+            raw
+        }
+    }
+
+    private suspend fun loadTasteSnapshot(
+        client: NeteaseGateway,
+        nowMs: Long = System.currentTimeMillis(),
+    ): CachedTasteSnapshot? {
+        client.sessions.ready.await()
+        val state = client.sessions.state.value
+        val uid = state.profile?.uid?.takeIf { state.loggedIn && !state.stale && it > 0 }
+        val revision = state.revision
+        syncCacheAccount(uid, revision)
+        if (uid == null) return null
+
+        tasteCache?.takeIf {
+            it.uid == uid && it.revision == revision && nowMs - it.atMs < TASTE_CACHE_TTL_MS
+        }?.let { return it }
+
+        return tasteCacheMutex.withLock {
+            val freshState = client.sessions.state.value
+            val freshUid = freshState.profile?.uid?.takeIf { freshState.loggedIn && !freshState.stale && it > 0 }
+            val freshRev = freshState.revision
+            syncCacheAccount(freshUid, freshRev)
+            if (freshUid == null) return@withLock null
+            tasteCache?.takeIf {
+                it.uid == freshUid && it.revision == freshRev && nowMs - it.atMs < TASTE_CACHE_TTL_MS
+            }?.let { return@withLock it }
+
+            val (snapshot, shouldCache) = coroutineScope {
+                val recentJob = async<List<Song>?> {
+                    runCatchingCancellable {
+                        withTimeoutOrNull(TASTE_TIMEOUT_MS) { fetchRecentSongsOrNull(TASTE_RECENT_LIMIT, client) }
+                    }.getOrNull()
+                }
+                val likedJob = async<Pair<List<Long>, List<Song>?>?> {
+                    val ids = runCatchingCancellable {
+                        withTimeoutOrNull(TASTE_TIMEOUT_MS) { fetchLikedIdsOrNull(client) }
+                    }.getOrNull() ?: return@async null
+                    val sampleIds = sampleLikedIds(ids)
+                    val sample = if (sampleIds.isEmpty()) {
+                        emptyList<Song>()
+                    } else {
+                        runCatchingCancellable {
+                            withTimeoutOrNull(TASTE_TIMEOUT_MS) { fetchSongsByIdsOrNull(sampleIds, client) }
+                        }.getOrNull() ?: return@async ids to null
+                    }
+                    ids to sample
+                }
+                val dailyJob = async<JsonObject?> {
+                    runCatchingCancellable {
+                        withTimeoutOrNull(TASTE_TIMEOUT_MS) { client.daily() }
+                    }.getOrNull()
+                }
+                val recentOrNull = recentJob.await()
+                val likedPair = likedJob.await()
+                val dailyRaw = dailyJob.await()
+                val recent = recentOrNull ?: emptyList<Song>()
+                val likedIdList = likedPair?.first ?: emptyList<Long>()
+                val likedSample = likedPair?.second ?: emptyList<Song>()
+                val daily = dailyRaw?.let { songsOf(it.array("daily")) }.orEmpty()
+                val forYou = dailyRaw?.let { songsOf(it.array("forYou")) }.orEmpty()
+                val built = CachedTasteSnapshot(
+                    uid = freshUid,
+                    revision = freshRev,
+                    atMs = nowMs,
+                    recent = recent,
+                    likedIds = likedIdList,
+                    likedSampleSongs = likedSample,
+                    daily = daily,
+                    forYou = forYou,
+                )
+                val complete = recentOrNull != null &&
+                    likedPair != null &&
+                    likedPair.second != null &&
+                    dailyRaw != null &&
+                    (daily.isNotEmpty() || forYou.isNotEmpty())
+                val nonEmpty = recent.isNotEmpty() || likedIdList.isNotEmpty() || daily.isNotEmpty() || forYou.isNotEmpty()
+                built to (complete && nonEmpty)
+            }
+            if (shouldCache) {
+                synchronized(cacheStateLock) {
+                    if (lastCacheAccountKey == (freshUid to freshRev)) {
+                        tasteCache = snapshot
+                    }
+                }
+            }
+            snapshot
+        }
+    }
 
     // ---- JSON helpers ----------------------------------------------------
 
@@ -150,11 +326,23 @@ object NeteaseRepository {
         return emptyList()
     }
 
+    private suspend fun fetchSongsByIdsOrNull(ids: List<Long>, client: NeteaseGateway): List<Song>? {
+        if (ids.isEmpty()) return emptyList<Song>()
+        val out = mutableListOf<Song>()
+        for (chunk in ids.chunked(500)) {
+            currentCoroutineContext().ensureActive()
+            val songs = runCatchingCancellable { songsOf(client.songDetail(chunk).array("songs")) }
+                .getOrNull() ?: return null
+            out += songs
+        }
+        return out
+    }
+
     private suspend fun songsByIds(ids: List<Long>, client: NeteaseGateway = gateway): List<Song> {
-        if (ids.isEmpty()) return emptyList()
+        if (ids.isEmpty()) return emptyList<Song>()
         return ids.chunked(500).flatMap { chunk ->
             currentCoroutineContext().ensureActive()
-            runCatchingCancellable { songsOf(client.songDetail(chunk).array("songs")) }.getOrDefault(emptyList())
+            runCatchingCancellable { songsOf(client.songDetail(chunk).array("songs")) }.getOrDefault(emptyList<Song>())
         }
     }
 
@@ -354,7 +542,7 @@ object NeteaseRepository {
 
     suspend fun moodAndGenres(): List<MoodGenreSection> {
         val sections = mutableListOf<MoodGenreSection>()
-        runCatching { gateway.styleList() }.getOrNull()?.let { raw ->
+        cachedStyleList(gateway)?.let { raw ->
             sections += NeteaseParsing.parseStyleSections(raw)
         }
         runCatching { gateway.toplist() }.getOrNull()?.let { raw ->
@@ -411,59 +599,60 @@ object NeteaseRepository {
         return moodShelves(query, client)
     }
 
-    private suspend fun moodShelves(
+    internal suspend fun moodShelves(
         query: NeteaseMoodQuery,
         client: NeteaseGateway = NeteaseService.gateway(),
+        nowMs: Long = System.currentTimeMillis(),
     ): List<HomeShelf> = coroutineScope {
-        val loggedIn = loggedInUid(client) != null
+        client.sessions.ready.await()
+        val state = client.sessions.state.value
+        val uid = state.profile?.uid?.takeIf { state.loggedIn && !state.stale && it > 0 }
+        val revision = state.revision
+        syncCacheAccount(uid, revision)
+        val cacheKey = "${uid ?: "anon"}:${query.mood}"
+        moodQueueCache[cacheKey]?.takeIf {
+            it.uid == uid && it.revision == revision && nowMs - it.atMs < MOOD_QUEUE_CACHE_TTL_MS
+        }?.let { return@coroutineScope it.shelves }
+
         val styleJob = async {
-            val styleRaw = runCatchingCancellable { client.styleList() }.getOrNull()
-            val matchedTags = styleRaw?.let { NeteaseParsing.matchStyleTags(it, query.tagNames, limit = 2) }.orEmpty()
-            val songs = mutableListOf<Song>()
-            val names = mutableListOf<String>()
-            for (tag in matchedTags) {
-                currentCoroutineContext().ensureActive()
-                val raw = runCatchingCancellable { client.styleSongs(tag.id, size = 50) }.getOrNull() ?: continue
-                val list = NeteaseParsing.parseSongList(raw)
-                if (list.isNotEmpty()) {
-                    names += tag.name
-                    songs += list
-                }
-            }
-            names to songs.distinctBy { it.videoId }
+            val styleRaw = cachedStyleList(client, nowMs)
+            val matchedTag = styleRaw?.let { NeteaseParsing.matchStyleTags(it, query.tagNames, limit = 1) }
+                ?.firstOrNull()
+                ?: return@async emptyList<String>() to emptyList<Song>()
+            currentCoroutineContext().ensureActive()
+            val raw = runCatchingCancellable {
+                withTimeoutOrNull(MOOD_DETAIL_TIMEOUT_MS) { client.styleSongs(matchedTag.id, size = 50) }
+            }.getOrNull() ?: return@async emptyList<String>() to emptyList<Song>()
+            val list = NeteaseParsing.parseSongList(raw).distinctBy { it.videoId }
+            if (list.isEmpty()) emptyList<String>() to emptyList<Song>()
+            else listOf(matchedTag.name) to list
         }
         // Strictly search playlists (type = 1000); never search track titles by mood word (type = 1).
         val playlistsJob = async {
             val pool = linkedMapOf<String, ShelfItem>()
             for (term in query.searchTerms.take(2)) {
                 currentCoroutineContext().ensureActive()
-                val raw = runCatchingCancellable { client.search(term, 1000, 12) }.getOrNull() ?: continue
+                val raw = runCatchingCancellable {
+                    withTimeoutOrNull(MOOD_DETAIL_TIMEOUT_MS) { client.search(term, 1000, 12) }
+                }.getOrNull() ?: continue
                 NeteaseParsing.parsePlaylistItems(raw.obj("result")).forEach { item ->
                     item.browseId?.let { id -> pool.putIfAbsent(id, item) }
                 }
-                if (pool.size >= MOOD_PLAYLIST_CANDIDATES) break
+                if (pool.size >= MOOD_SEARCH_ENOUGH_CANDIDATES) break
             }
             pool.values.take(MOOD_PLAYLIST_CANDIDATES)
         }
-        val recentJob = async { if (loggedIn) runCatchingCancellable { recentSongs(50, client) }.getOrDefault(emptyList()) else emptyList() }
-        val likedJob = async { if (loggedIn) runCatchingCancellable { likedSongs(client) }.getOrDefault(emptyList()) else emptyList() }
-        val dailyJob = async {
-            if (loggedIn) {
-                val raw = runCatchingCancellable { client.daily() }.getOrNull()
-                val daily = raw?.let { songsOf(it.array("daily")) }.orEmpty()
-                val forYou = raw?.let { songsOf(it.array("forYou")) }.orEmpty()
-                (daily + forYou).distinctBy { it.videoId }
-            } else {
-                emptyList()
-            }
+        val tasteJob = async {
+            if (uid != null) loadTasteSnapshot(client, nowMs) else null
         }
 
         val (matchedTagNames, styleSongs) = styleJob.await()
         val candidates = playlistsJob.await()
-        val recent = recentJob.await()
-        val liked = likedJob.await()
-        val daily = dailyJob.await()
-        val profile = NeteaseRecommendations.buildTasteProfile(liked = liked, recent = recent, daily = daily)
+        val taste = tasteJob.await()
+        val recent = taste?.recent.orEmpty()
+        val liked = taste?.likedSampleSongs.orEmpty()
+        val daily = taste?.dailyAndForYou.orEmpty()
+        val profile = taste?.profile ?: NeteaseRecommendations.TasteProfile()
 
         // Pre-order candidates lightly by mood-term title hit (stable), then fetch details for top candidates.
         val toInspect = candidates
@@ -478,11 +667,15 @@ object NeteaseRepository {
         val fetchedPlaylists = toInspect.map { item ->
             async {
                 val id = item.browseId?.let(::numericId) ?: return@async null
-                val raw = runCatchingCancellable { client.playlistDetail(id) }.getOrNull() ?: return@async null
-                val playlist = raw.obj("playlist")
-                val tags = playlist.array("tags").mapNotNull { (it as? JsonPrimitive)?.contentOrNull }
-                val songs = playlistSongs(playlist, client, maxTracks = MOOD_PLAYLIST_MAX_TRACKS)
-                if (songs.isEmpty()) null else NeteaseRecommendations.MoodPlaylistCandidate(item, tags, songs)
+                runCatchingCancellable {
+                    withTimeoutOrNull(MOOD_DETAIL_TIMEOUT_MS) {
+                        val raw = client.playlistDetail(id)
+                        val playlist = raw.obj("playlist")
+                        val tags = playlist.array("tags").mapNotNull { (it as? JsonPrimitive)?.contentOrNull }
+                        val songs = playlistSongs(playlist, client, maxTracks = MOOD_PLAYLIST_MAX_TRACKS)
+                        if (songs.isEmpty()) null else NeteaseRecommendations.MoodPlaylistCandidate(item, tags, songs)
+                    }
+                }.getOrNull()
             }
         }.awaitAll().filterNotNull()
 
@@ -500,7 +693,7 @@ object NeteaseRepository {
             maxPerArtist = 2,
             limit = MOOD_QUEUE_LIMIT,
         )
-        if (assembled.isEmpty()) return@coroutineScope emptyList()
+        if (assembled.isEmpty()) return@coroutineScope emptyList<HomeShelf>()
 
         val topTitle = rankedPlaylists.firstOrNull()?.item?.title?.takeIf { !profile.isEmpty && it.isNotBlank() }
         val shelfTitle = topTitle ?: matchedTagNames.firstOrNull() ?: query.label
@@ -509,7 +702,7 @@ object NeteaseRepository {
         } else {
             query.label
         }
-        listOf(
+        val result = listOf(
             HomeShelf(
                 title = shelfTitle,
                 subtitle = shelfSubtitle,
@@ -517,6 +710,8 @@ object NeteaseRepository {
                 layout = ShelfLayout.LIST,
             ),
         )
+        moodQueueCache[cacheKey] = CachedMoodQueue(uid = uid, revision = revision, atMs = nowMs, shelves = result)
+        result
     }
 
     // ---- Search ----------------------------------------------------------
@@ -628,15 +823,18 @@ object NeteaseRepository {
 
     // ---- Library & history ----------------------------------------------
 
-    suspend fun likedIds(client: NeteaseGateway = NeteaseService.gateway()): List<Long> {
+    private suspend fun fetchLikedIdsOrNull(client: NeteaseGateway): List<Long>? {
         client.sessions.ready.await()
         val expected = client.sessions.state.value
-        if (!expected.loggedIn || expected.stale) return emptyList()
-        val uid = expected.profile?.uid?.toString() ?: return emptyList()
-        val raw = runCatching { client.likelist(uid) }.getOrNull() ?: return emptyList()
-        val array = (raw["ids"] ?: raw["data"]) as? JsonArray ?: return emptyList()
+        if (!expected.loggedIn || expected.stale) return null
+        val uid = expected.profile?.uid?.toString() ?: return null
+        val raw = runCatchingCancellable { client.likelist(uid) }.getOrNull() ?: return null
+        val array = (raw["ids"] ?: raw["data"]) as? JsonArray ?: return null
         return array.mapNotNull { (it as? JsonPrimitive)?.longOrNull ?: (it as? JsonPrimitive)?.contentOrNull?.toLongOrNull() }
     }
+
+    suspend fun likedIds(client: NeteaseGateway = NeteaseService.gateway()): List<Long> =
+        fetchLikedIdsOrNull(client) ?: emptyList<Long>()
 
     suspend fun likedSongs(client: NeteaseGateway = NeteaseService.gateway()): List<Song> =
         songsByIds(likedIds(client), client)
@@ -664,10 +862,13 @@ object NeteaseRepository {
         LibraryPage(likedSongs = liked, librarySongs = emptyList(), shelves = shelves)
     }
 
-    suspend fun recentSongs(limit: Int = 50, client: NeteaseGateway = gateway): List<Song> {
-        val raw = runCatching { client.recent(limit) }.getOrNull() ?: return emptyList()
+    private suspend fun fetchRecentSongsOrNull(limit: Int, client: NeteaseGateway): List<Song>? {
+        val raw = runCatchingCancellable { client.recent(limit) }.getOrNull() ?: return null
         return songsOf(raw.array("songs"))
     }
+
+    suspend fun recentSongs(limit: Int = 50, client: NeteaseGateway = gateway): List<Song> =
+        fetchRecentSongsOrNull(limit, client) ?: emptyList<Song>()
 
     suspend fun history(): List<Song> = recentSongs(100)
 
@@ -932,17 +1133,29 @@ object NeteaseRepository {
         listOfNotNull(lead) + rest
     }
 
-    internal suspend fun personalMix(client: NeteaseGateway = NeteaseService.gateway()): List<Song> = coroutineScope {
-        val loggedIn = loggedInUid(client) != null
-        val dailyJob = async { runCatching { client.daily() }.getOrNull() }
-        val likedJob = async { if (loggedIn) runCatching { likedSongs(client) }.getOrDefault(emptyList()) else emptyList() }
-        val recentJob = async { if (loggedIn) runCatching { recentSongs(50, client) }.getOrDefault(emptyList()) else emptyList() }
-
-        val dailyRaw = dailyJob.await()
-        val daily = dailyRaw?.let { songsOf(it.array("daily")) }.orEmpty()
-        val forYou = dailyRaw?.let { songsOf(it.array("forYou")) }.orEmpty()
-        val liked = likedJob.await()
-        val recent = recentJob.await()
+    internal suspend fun personalMix(
+        client: NeteaseGateway = NeteaseService.gateway(),
+        nowMs: Long = System.currentTimeMillis(),
+    ): List<Song> = coroutineScope {
+        val taste = loadTasteSnapshot(client, nowMs)
+        val daily: List<Song>
+        val forYou: List<Song>
+        val liked: List<Song>
+        val recent: List<Song>
+        if (taste != null) {
+            daily = taste.daily
+            forYou = taste.forYou
+            liked = taste.likedSampleSongs
+            recent = taste.recent.take(TASTE_PROFILE_RECENT_LIMIT)
+        } else {
+            val dailyRaw = runCatchingCancellable {
+                withTimeoutOrNull(MOOD_DETAIL_TIMEOUT_MS) { client.daily() }
+            }.getOrNull()
+            daily = dailyRaw?.let { songsOf(it.array("daily")) }.orEmpty()
+            forYou = dailyRaw?.let { songsOf(it.array("forYou")) }.orEmpty()
+            liked = emptyList<Song>()
+            recent = emptyList<Song>()
+        }
 
         val assembled = NeteaseRecommendations.assemblePersonalMixQueue(
             daily = daily,
@@ -954,39 +1167,55 @@ object NeteaseRepository {
         publicNewSongs(30, client).ifEmpty { topChartSongs(30, client) }
     }
 
-    internal suspend fun discoveryMix(client: NeteaseGateway = NeteaseService.gateway()): List<Song> = coroutineScope {
-        val loggedIn = loggedInUid(client) != null
-        val recentJob = async { if (loggedIn) runCatchingCancellable { recentSongs(100, client) }.getOrDefault(emptyList()) else emptyList() }
-        val likedJob = async {
-            if (!loggedIn) return@async emptyList<Long>() to emptyList<Song>()
-            val ids = runCatchingCancellable { likedIds(client) }.getOrDefault(emptyList())
-            val songs = songsByIds(ids, client)
-            ids to songs
+    internal suspend fun discoveryMix(
+        client: NeteaseGateway = NeteaseService.gateway(),
+        nowMs: Long = System.currentTimeMillis(),
+    ): List<Song> = coroutineScope {
+        val taste = loadTasteSnapshot(client, nowMs)
+        val loggedIn = taste != null
+        val recent: List<Song>
+        val likedIdStrings: Set<String>
+        val likedSample: List<Song>
+        val daily: List<Song>
+        val forYou: List<Song>
+        if (taste != null) {
+            recent = taste.recent
+            likedIdStrings = taste.likedIdStrings
+            likedSample = taste.likedSampleSongs
+            daily = taste.daily
+            forYou = taste.forYou
+        } else {
+            val dailyRaw = runCatchingCancellable {
+                withTimeoutOrNull(MOOD_DETAIL_TIMEOUT_MS) { client.daily() }
+            }.getOrNull()
+            recent = emptyList<Song>()
+            likedIdStrings = emptySet<String>()
+            likedSample = emptyList<Song>()
+            daily = dailyRaw?.let { songsOf(it.array("daily")) }.orEmpty()
+            forYou = dailyRaw?.let { songsOf(it.array("forYou")) }.orEmpty()
         }
-        val dailyJob = async { runCatchingCancellable { client.daily() }.getOrNull() }
-
-        val recent = recentJob.await()
-        val (likedIdList, liked) = likedJob.await()
-        val likedIdStrings = likedIdList.mapTo(HashSet()) { it.toString() }
-        val dailyRaw = dailyJob.await()
-        val daily = dailyRaw?.let { songsOf(it.array("daily")) }.orEmpty()
-        val forYou = dailyRaw?.let { songsOf(it.array("forYou")) }.orEmpty()
 
         val excluded = recent.mapTo(HashSet()) { it.videoId } + likedIdStrings
-        val seeds = (recent.take(30) + liked.shuffled().take(20))
+        val seeds = (recent.take(30) + likedSample.shuffled().take(20))
             .distinctBy { it.videoId }
             .shuffled()
             .take(4)
 
         val expanded = seeds.map { seed ->
             async {
-                val simi = runCatching { NeteaseParsing.parseSongList(client.simiSong(seed.videoId, 20)) }
-                    .getOrDefault(emptyList())
+                val simi = runCatchingCancellable {
+                    withTimeoutOrNull(MOOD_DETAIL_TIMEOUT_MS) {
+                        NeteaseParsing.parseSongList(client.simiSong(seed.videoId, 20))
+                    }
+                }.getOrNull().orEmpty()
                 val seedRadio = if (loggedIn) {
-                    runCatching { NeteaseParsing.parseSongList(client.radio(seed.videoId, count = 20)) }
-                        .getOrDefault(emptyList())
+                    runCatchingCancellable {
+                        withTimeoutOrNull(MOOD_DETAIL_TIMEOUT_MS) {
+                            NeteaseParsing.parseSongList(client.radio(seed.videoId, count = 20))
+                        }
+                    }.getOrNull().orEmpty()
                 } else {
-                    emptyList()
+                    emptyList<Song>()
                 }
                 simi + seedRadio
             }
@@ -999,37 +1228,49 @@ object NeteaseRepository {
         )
         if (filtered.isNotEmpty()) return@coroutineScope filtered
         // Last-resort fallback only when every candidate was empty/unavailable.
-        val publicFallback = NeteaseRecommendations.assembleDiscoveryQueue(
+        NeteaseRecommendations.assembleDiscoveryQueue(
             candidates = publicNewSongs(40, client) + topChartSongs(40, client),
             excludedIds = excluded,
         )
-        publicFallback
     }
 
     internal suspend fun newReleaseMix(
         client: NeteaseGateway = NeteaseService.gateway(),
         nowMs: Long = System.currentTimeMillis(),
     ): List<Song> = coroutineScope {
-        val uid = loggedInUid(client)
-        val recentJob = async { if (uid != null) runCatching { recentSongs(50, client) }.getOrDefault(emptyList()) else emptyList() }
-        val likedJob = async { if (uid != null) runCatching { likedSongs(client) }.getOrDefault(emptyList()) else emptyList() }
-        val dailyJob = async { runCatching { client.daily() }.getOrNull() }
-        val publicNewJob = async { publicNewSongs(30, client) }
+        val taste = loadTasteSnapshot(client, nowMs)
+        val uid = taste?.uid
+        val recent = taste?.recent?.take(TASTE_PROFILE_RECENT_LIMIT).orEmpty()
+        val liked = taste?.likedSampleSongs.orEmpty()
+        val dailyJob = async {
+            if (taste != null) {
+                taste.daily
+            } else {
+                runCatchingCancellable {
+                    withTimeoutOrNull(NEW_RELEASE_TIMEOUT_MS) { client.daily() }
+                }.getOrNull()?.let { songsOf(it.array("daily")) }.orEmpty()
+            }
+        }
+        val publicNewJob = async {
+            runCatchingCancellable {
+                withTimeoutOrNull(NEW_RELEASE_TIMEOUT_MS) { publicNewSongs(30, client) }
+            }.getOrNull().orEmpty()
+        }
         val followedIdsJob = async {
             if (uid != null) {
                 val cached = NeteaseArtistCache.items(uid).map { it.id.toString() }
                 if (cached.isNotEmpty()) cached
-                else runCatching {
-                    NeteaseParsing.parseArtistSublist(client.artistSublist(limit = 50, offset = 0))
-                        .items.map { it.id.toString() }
-                }.getOrDefault(emptyList())
+                else runCatchingCancellable {
+                    withTimeoutOrNull(NEW_RELEASE_TIMEOUT_MS) {
+                        NeteaseParsing.parseArtistSublist(client.artistSublist(limit = 50, offset = 0))
+                            .items.map { it.id.toString() }
+                    }
+                }.getOrNull().orEmpty()
             } else {
-                emptyList()
+                emptyList<String>()
             }
         }
 
-        val recent = recentJob.await()
-        val liked = likedJob.await()
         val followedIds = followedIdsJob.await()
         val recentArtistIds = recent
             .mapNotNull { it.artistId?.let(::numericId) }
@@ -1038,12 +1279,14 @@ object NeteaseRepository {
             .entries
             .sortedByDescending { it.value }
             .map { it.key }
-        val targetArtistIds = (recentArtistIds + followedIds).distinct().take(8)
+        val targetArtistIds = (recentArtistIds + followedIds).distinct().take(NEW_RELEASE_TARGET_ARTISTS)
 
         val releaseCutoffMs = nowMs - NEW_RELEASE_MAX_AGE_MS
         val newestAlbums = targetArtistIds.map { artistId ->
             async {
-                val raw = runCatching { client.artistAlbums(artistId, limit = 5) }.getOrNull() ?: return@async emptyList<String>()
+                val raw = runCatchingCancellable {
+                    withTimeoutOrNull(NEW_RELEASE_TIMEOUT_MS) { client.artistAlbums(artistId, limit = 5) }
+                }.getOrNull() ?: return@async emptyList<String>()
                 raw.array("hotAlbums")
                     .filterIsInstance<JsonObject>()
                     .filter { it.long("publishTime") >= releaseCutoffMs }
@@ -1051,18 +1294,19 @@ object NeteaseRepository {
                     .take(2)
                     .mapNotNull { it.long("id").takeIf { id -> id > 0 }?.toString() }
             }
-        }.awaitAll().flatten().distinct().take(10)
+        }.awaitAll().flatten().distinct().take(NEW_RELEASE_TARGET_ALBUMS)
 
         val artistNewTracks = newestAlbums.map { albumId ->
             async {
-                val raw = runCatching { client.album(albumId) }.getOrNull() ?: return@async emptyList<Song>()
+                val raw = runCatchingCancellable {
+                    withTimeoutOrNull(NEW_RELEASE_TIMEOUT_MS) { client.album(albumId) }
+                }.getOrNull() ?: return@async emptyList<Song>()
                 val songs = songsOf(raw.array("songs").takeIf { it.isNotEmpty() } ?: raw.obj("album").array("songs"))
                 songs.take(3)
             }
         }.awaitAll().flatten()
 
-        val dailyRaw = dailyJob.await()
-        val daily = dailyRaw?.let { songsOf(it.array("daily")) }.orEmpty()
+        val daily = dailyJob.await()
         val publicNew = publicNewJob.await()
         val preferredArtistKeys = buildSet {
             recent.forEach { addAll(NeteaseRecommendations.artistKeys(it)) }

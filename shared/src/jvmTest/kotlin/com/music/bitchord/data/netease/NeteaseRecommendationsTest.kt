@@ -34,11 +34,13 @@ class NeteaseRecommendationsTest {
     @BeforeTest
     fun resetArtistCacheBefore() {
         NeteaseArtistCache.install(MemoryNeteaseArtistCacheVault())
+        NeteaseRepository.clearRecommendationCaches()
     }
 
     @AfterTest
     fun resetArtistCacheAfter() {
         NeteaseArtistCache.install(MemoryNeteaseArtistCacheVault())
+        NeteaseRepository.clearRecommendationCaches()
     }
 
     private fun song(id: String, title: String, artistId: String, artistName: String = artistId) = Song(
@@ -413,7 +415,7 @@ class NeteaseRecommendationsTest {
             val likesBeforeDiscovery = fx.paths.count { it == "/eapi/song/like/get" }
             val discovery = NeteaseRepository.watchQueue(WatchTarget("ncm-mix:discover"), fx.gateway)
             val likesDuringDiscovery = fx.paths.count { it == "/eapi/song/like/get" } - likesBeforeDiscovery
-            assertEquals(1, likesDuringDiscovery, "discoveryMix must fetch likedIds only once")
+            assertEquals(0, likesDuringDiscovery, "discoveryMix must reuse cached taste snapshot")
             val discIds = discovery.map { it.videoId }.toSet()
             assertFalse("100" in discIds, "history song must be filtered from Discovery Station")
             assertFalse("200" in discIds, "liked song must be filtered from Discovery Station")
@@ -422,6 +424,7 @@ class NeteaseRecommendationsTest {
             val newRelease = NeteaseRepository.watchQueue(WatchTarget("ncm-mix:new-release"), fx.gateway)
             assertEquals("400", newRelease.first().videoId)
             assertFalse(newRelease.any { it.videoId == "401" }, "stale albums older than 180 days must be skipped")
+            assertEquals(1, fx.paths.count { it == "/eapi/song/like/get" }, "mixes must share one likedIds fetch")
 
             val playlistQueue = NeteaseRepository.watchQueue(WatchTarget("VL555"), fx.gateway)
             assertEquals(listOf("555"), playlistQueue.map { it.videoId })
@@ -504,8 +507,232 @@ class NeteaseRecommendationsTest {
             searchBodies.forEach { (_, formBody) ->
                 assertEquals(1000, decodeEapiPayload(formBody)["type"]?.jsonPrimitive?.intOrNull)
             }
-            assertEquals(1, fx.paths.count { it == "/weapi/v3/song/detail" }, "maxTracks=120 must cap trackIds before chunked(500)")
+            assertEquals(1, fx.paths.count { it == "/weapi/v3/song/detail" }, "maxTracks=60 must cap trackIds before chunked(500)")
             assertEquals(listOf("601"), shelves.flatMap { it.items }.mapNotNull { it.videoId })
+        }
+    }
+
+    @Test
+    fun `taste profile style list and mood queue caches avoid duplicate requests across taps`() = runBlocking {
+        val sixPlaylists = (1..8).joinToString(",") {
+            """{"id":${2000 + it},"name":"快乐歌单$it","coverImgUrl":"http://p1.music.126.net/p$it.jpg"}"""
+        }
+        Fixture { path ->
+            when (path) {
+                "/weapi/tag/list/get" -> jsonOk("""{"code":200,"data":[{"tagId":999,"tagName":"戏曲","enName":"Opera"}]}""")
+                "/eapi/cloudsearch/pc" -> jsonOk("""{"code":200,"result":{"playlists":[$sixPlaylists]}}""")
+                "/eapi/v6/playlist/detail" -> jsonOk(
+                    """{"code":200,"playlist":{"id":2001,"name":"快乐歌单1","tags":["快乐"],"tracks":[${songJson(701, "MoodTrack", 71, "Artist A")}]}}""",
+                )
+                "/weapi/play-record/song/list" ->
+                    jsonOk("""{"code":200,"data":{"list":[{"data":${songJson(701, "MoodTrack", 71, "Artist A")}}]}}""")
+                "/eapi/song/like/get" -> jsonOk("""{"code":200,"ids":[701]}""")
+                "/weapi/v3/song/detail" -> jsonOk("""{"code":200,"songs":[${songJson(701, "MoodTrack", 71, "Artist A")}]}""")
+                "/weapi/v3/discovery/recommend/songs" ->
+                    jsonOk("""{"code":200,"data":{"dailySongs":[${songJson(702, "DailyTrack", 72, "Artist B")}]}}""")
+                "/eapi/v1/radio/get" -> jsonOk("""{"code":200,"data":[]}""")
+                "/eapi/v1/discovery/simiSong" ->
+                    jsonOk("""{"code":200,"songs":[${songJson(703, "SimiTrack", 73, "Artist C")}]}""")
+                else -> jsonOk("""{"code":200}""")
+            }
+        }.use { fx ->
+            val firstMood = NeteaseRepository.moodGenreShelves(
+                browseId = TopPickMood.CATEGORY_BROWSE_ID,
+                params = TopPickMood.FEEL_GOOD.params,
+                mood = TopPickMood.FEEL_GOOD.name,
+                client = fx.gateway,
+            )
+            assertTrue(firstMood.isNotEmpty())
+            assertEquals(1, fx.paths.count { it == "/eapi/cloudsearch/pc" }, "first search term reaching 6 candidates must stop")
+            assertEquals(4, fx.paths.count { it == "/eapi/v6/playlist/detail" }, "moodShelves must inspect at most 4 playlists")
+
+            val detailsAfterFirst = fx.paths.count { it == "/eapi/v6/playlist/detail" }
+            val searchesAfterFirst = fx.paths.count { it == "/eapi/cloudsearch/pc" }
+            val sameMoodAgain = NeteaseRepository.moodGenreShelves(
+                browseId = TopPickMood.CATEGORY_BROWSE_ID,
+                params = TopPickMood.FEEL_GOOD.params,
+                mood = TopPickMood.FEEL_GOOD.name,
+                client = fx.gateway,
+            )
+            assertEquals(firstMood, sameMoodAgain)
+            assertEquals(detailsAfterFirst, fx.paths.count { it == "/eapi/v6/playlist/detail" }, "cached mood must not re-fetch playlist details")
+            assertEquals(searchesAfterFirst, fx.paths.count { it == "/eapi/cloudsearch/pc" }, "cached mood must not re-search")
+
+            val otherMood = NeteaseRepository.moodGenreShelves(
+                browseId = TopPickMood.CATEGORY_BROWSE_ID,
+                params = TopPickMood.RELAX.params,
+                mood = TopPickMood.RELAX.name,
+                client = fx.gateway,
+            )
+            assertTrue(otherMood.isNotEmpty())
+            val mix = NeteaseRepository.watchQueue(WatchTarget("ncm-mix:supermix"), fx.gateway)
+            assertTrue(mix.isNotEmpty())
+            val discovery = NeteaseRepository.watchQueue(WatchTarget("ncm-mix:discover"), fx.gateway)
+            assertTrue(discovery.isNotEmpty())
+
+            assertEquals(1, fx.paths.count { it == "/eapi/song/like/get" }, "likedIds must be fetched once across moods and mixes")
+            assertEquals(1, fx.paths.count { it == "/weapi/play-record/song/list" }, "recent must be fetched once across moods and mixes")
+            assertEquals(1, fx.paths.count { it == "/weapi/v3/discovery/recommend/songs" }, "daily must be fetched once across moods and mixes")
+            assertEquals(1, fx.paths.count { it == "/weapi/tag/list/get" }, "styleList must be cached across moods")
+        }
+    }
+
+    @Test
+    fun `discoveryMix samples first 200 liked songs for detail while excluding full likedIds beyond 200`() = runBlocking {
+        assertEquals(200, NeteaseRepository.sampleLikedIds((1L..550L).toList()).size)
+        assertEquals((1L..200L).toList(), NeteaseRepository.sampleLikedIds((1L..550L).toList()))
+
+        val allLikedIds = (1L..550L).joinToString(",")
+        Fixture { path ->
+            when (path) {
+                "/eapi/song/like/get" -> jsonOk("""{"code":200,"ids":[$allLikedIds]}""")
+                "/weapi/v3/song/detail" -> jsonOk("""{"code":200,"songs":[${songJson(1, "SeedLiked", 11, "Artist 1")}]}""")
+                "/weapi/play-record/song/list" ->
+                    jsonOk("""{"code":200,"data":{"list":[{"data":${songJson(10, "Recent", 10, "RecentArtist")}}]}}""")
+                "/weapi/v3/discovery/recommend/songs" ->
+                    jsonOk("""{"code":200,"data":{"dailySongs":[${songJson(250, "Liked250", 25, "A25")},${songJson(550, "Liked550", 55, "A55")},${songJson(900, "Fresh900", 90, "A90")}]}}""")
+                "/eapi/v1/discovery/simiSong" ->
+                    jsonOk("""{"code":200,"songs":[${songJson(250, "Liked250", 25, "A25")},${songJson(901, "Fresh901", 91, "A91")}]}""")
+                "/eapi/v1/radio/get" ->
+                    jsonOk("""{"code":200,"data":[{"songInfo":${songJson(550, "Liked550", 55, "A55")}},{"songInfo":${songJson(902, "Fresh902", 92, "A92")}}]}""")
+                else -> jsonOk("""{"code":200}""")
+            }
+        }.use { fx ->
+            val discovery = NeteaseRepository.watchQueue(WatchTarget("ncm-mix:discover"), fx.gateway)
+            val ids = discovery.map { it.videoId }.toSet()
+            assertEquals(1, fx.paths.count { it == "/weapi/v3/song/detail" }, "550 likedIds must be sampled to 200 so songDetail runs once")
+            assertFalse("1" in ids, "liked song inside first 200 must be excluded")
+            assertFalse("250" in ids, "liked song #250 must still be excluded")
+            assertFalse("550" in ids, "liked song #550 must still be excluded")
+            assertTrue(ids.containsAll(setOf("900", "901", "902")))
+        }
+    }
+
+    @Test
+    fun `moodShelves skips slow playlist detail after timeout without blocking other candidates`() = runBlocking {
+        val detailCalls = java.util.concurrent.atomic.AtomicInteger(0)
+        Fixture(loggedIn = false) { path ->
+            when (path) {
+                "/weapi/tag/list/get" -> jsonOk("""{"code":200,"data":[]}""")
+                "/eapi/cloudsearch/pc" -> jsonOk(
+                    """{"code":200,"result":{"playlists":[{"id":3001,"name":"快乐慢歌单"},{"id":3002,"name":"快乐快歌单"}]}}""",
+                )
+                "/eapi/v6/playlist/detail" -> {
+                    val count = detailCalls.incrementAndGet()
+                    if (count == 1) {
+                        MockResponse().setResponseCode(200)
+                            .setHeader("Content-Type", "application/json")
+                            .setBody("""{"code":200,"playlist":{"id":3001,"name":"快乐慢歌单","tags":["快乐"],"tracks":[${songJson(801, "Slow", 81, "S1")}]}}""")
+                            .setBodyDelay(3500, java.util.concurrent.TimeUnit.MILLISECONDS)
+                    } else {
+                        jsonOk("""{"code":200,"playlist":{"id":3002,"name":"快乐快歌单","tags":["快乐"],"tracks":[${songJson(802, "Fast", 82, "F1")}]}}""")
+                    }
+                }
+                else -> jsonOk("""{"code":200}""")
+            }
+        }.use { fx ->
+            val shelves = NeteaseRepository.moodGenreShelves(
+                browseId = TopPickMood.CATEGORY_BROWSE_ID,
+                params = TopPickMood.FEEL_GOOD.params,
+                mood = TopPickMood.FEEL_GOOD.name,
+                client = fx.gateway,
+            )
+            val ids = shelves.flatMap { it.items }.mapNotNull { it.videoId }.toSet()
+            assertTrue("802" in ids, "fast playlist should still succeed when another times out")
+            assertFalse("801" in ids, "slow playlist exceeding 2.5s timeout must be skipped")
+        }
+    }
+
+    @Test
+    fun `partial failure or timeout in taste snapshot is not cached and recovers on next tap`() = runBlocking {
+        val likeFails = java.util.concurrent.atomic.AtomicBoolean(true)
+        val recentSlow = java.util.concurrent.atomic.AtomicBoolean(false)
+        val styleEmpty = java.util.concurrent.atomic.AtomicBoolean(true)
+        val recent100 = (1..100).joinToString(",") {
+            """{"data":${songJson(it.toLong(), "Recent$it", it.toLong(), "R$it")}}"""
+        }
+        Fixture { path ->
+            when (path) {
+                "/eapi/song/like/get" ->
+                    if (likeFails.get()) MockResponse().setResponseCode(500).setBody("""{"code":500}""")
+                    else jsonOk("""{"code":200,"ids":[200]}""")
+                "/weapi/v3/song/detail" ->
+                    jsonOk("""{"code":200,"songs":[${songJson(200, "Liked200", 20, "Artist20")}]}""")
+                "/weapi/play-record/song/list" -> {
+                    val response = jsonOk("""{"code":200,"data":{"list":[$recent100]}}""")
+                    if (recentSlow.get()) response.setBodyDelay(3500, java.util.concurrent.TimeUnit.MILLISECONDS) else response
+                }
+                "/weapi/v3/discovery/recommend/songs" ->
+                    jsonOk("""{"code":200,"data":{"dailySongs":[${songJson(80, "Recent80", 80, "R80")},${songJson(200, "Liked200", 20, "Artist20")},${songJson(900, "Fresh900", 90, "A90")}]}}""")
+                "/eapi/v1/discovery/simiSong" ->
+                    jsonOk("""{"code":200,"songs":[${songJson(901, "Fresh901", 91, "A91")}]}""")
+                "/eapi/v1/radio/get" ->
+                    jsonOk("""{"code":200,"data":[{"songInfo":${songJson(902, "Fresh902", 92, "A92")}}]}""")
+                "/weapi/tag/list/get" ->
+                    if (styleEmpty.get()) jsonOk("""{"code":200,"data":[]}""")
+                    else jsonOk("""{"code":200,"data":[{"tagId":999,"tagName":"戏曲","enName":"Opera"}]}""")
+                "/eapi/cloudsearch/pc" ->
+                    jsonOk("""{"code":200,"result":{"playlists":[{"id":4001,"name":"快乐精选"}]}}""")
+                "/eapi/v6/playlist/detail" ->
+                    jsonOk("""{"code":200,"playlist":{"id":4001,"name":"快乐精选","tags":["快乐"],"tracks":[${songJson(950, "MoodSong", 95, "M95")}]}}""")
+                else -> jsonOk("""{"code":200}""")
+            }
+        }.use { fx ->
+            // 1. likedIds returns 500 -> snapshot must NOT be cached.
+            val firstDiscovery = NeteaseRepository.watchQueue(WatchTarget("ncm-mix:discover"), fx.gateway)
+            assertTrue(firstDiscovery.isNotEmpty())
+            val likesAfterFail = fx.paths.count { it == "/eapi/song/like/get" }
+            val recentAfterFail = fx.paths.count { it == "/weapi/play-record/song/list" }
+            assertEquals(1, likesAfterFail)
+            assertEquals(1, recentAfterFail)
+
+            // 2. Recover likedIds, make recent time out (>2.5s) -> still must NOT be cached.
+            likeFails.set(false)
+            recentSlow.set(true)
+            val secondDiscovery = NeteaseRepository.watchQueue(WatchTarget("ncm-mix:discover"), fx.gateway)
+            assertTrue(secondDiscovery.isNotEmpty())
+            assertEquals(2, fx.paths.count { it == "/eapi/song/like/get" }, "failed snapshot must not be cached")
+            assertEquals(2, fx.paths.count { it == "/weapi/play-record/song/list" })
+
+            // 3. All succeed -> must re-fetch, exclude liked 200 and recent #80 (100-song window), and cache.
+            recentSlow.set(false)
+            val recovered = NeteaseRepository.watchQueue(WatchTarget("ncm-mix:discover"), fx.gateway)
+            val recoveredIds = recovered.map { it.videoId }.toSet()
+            assertEquals(3, fx.paths.count { it == "/eapi/song/like/get" }, "timed-out snapshot must not be cached")
+            assertEquals(3, fx.paths.count { it == "/weapi/play-record/song/list" })
+            assertFalse("200" in recoveredIds, "recovered liked song must be excluded")
+            assertFalse("80" in recoveredIds, "recent song #80 must be excluded by 100-song window")
+            assertTrue("900" in recoveredIds)
+
+            // 4. Subsequent tap reuses the valid cached snapshot.
+            val cached = NeteaseRepository.watchQueue(WatchTarget("ncm-mix:discover"), fx.gateway)
+            assertTrue(cached.isNotEmpty())
+            assertEquals(3, fx.paths.count { it == "/eapi/song/like/get" }, "healthy snapshot must be cached")
+            assertEquals(3, fx.paths.count { it == "/weapi/play-record/song/list" })
+
+            // 5. Empty styleList must not be cached; non-empty styleList must be cached.
+            NeteaseRepository.moodGenreShelves(
+                browseId = TopPickMood.CATEGORY_BROWSE_ID,
+                params = TopPickMood.FEEL_GOOD.params,
+                mood = TopPickMood.FEEL_GOOD.name,
+                client = fx.gateway,
+            )
+            assertEquals(1, fx.paths.count { it == "/weapi/tag/list/get" })
+            styleEmpty.set(false)
+            NeteaseRepository.moodGenreShelves(
+                browseId = TopPickMood.CATEGORY_BROWSE_ID,
+                params = TopPickMood.RELAX.params,
+                mood = TopPickMood.RELAX.name,
+                client = fx.gateway,
+            )
+            assertEquals(2, fx.paths.count { it == "/weapi/tag/list/get" }, "empty styleList must not be cached")
+            NeteaseRepository.moodGenreShelves(
+                browseId = TopPickMood.CATEGORY_BROWSE_ID,
+                params = TopPickMood.ENERGY.params,
+                mood = TopPickMood.ENERGY.name,
+                client = fx.gateway,
+            )
+            assertEquals(2, fx.paths.count { it == "/weapi/tag/list/get" }, "non-empty styleList must be cached")
         }
     }
 }

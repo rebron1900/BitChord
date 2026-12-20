@@ -291,13 +291,45 @@ object TopPicks {
     internal fun isAlbumBrowseId(id: String?): Boolean =
         id != null && (id.startsWith("MPRE") || (id.startsWith("ncmal:") && id.length > "ncmal:".length))
 
-    private suspend fun freshStation(pick: TopPick, target: WatchTarget): Result<List<Song>> = coroutineScope {
-        val mixAsync = async { YtMusicRepository.watchQueue(target) }
-        val history = YtMusicRepository.recentHistory().getOrNull().orEmpty()
+    internal suspend fun freshStation(
+        pick: TopPick,
+        target: WatchTarget,
+        fetchWatchQueue: suspend (WatchTarget) -> Result<List<Song>> = YtMusicRepository::watchQueue,
+        fetchHistory: suspend () -> List<Song> = { YtMusicRepository.recentHistory().getOrNull().orEmpty() },
+        fetchLikedIds: suspend () -> Set<String> = { YtMusicRepository.likedVideoIds().getOrNull().orEmpty() },
+        likedOverrides: () -> Set<String> = {
+            LikeState.overrides.value.filterValues { it == LikeStatus.LIKE }.keys
+        },
+    ): Result<List<Song>> = coroutineScope {
+        val discovery = pick.kind == TopPickKind.DISCOVERY_STATION
+        val seedArtist = pick.artistName?.takeIf { discovery }?.lowercase(Locale.ROOT)
+        // NetEase personal/discovery mixes already blend history, expand similar songs and
+        // strictly exclude full likedIds + recent history internally. Skip the redundant outer
+        // history + RDAMVM radio fan-out, while still layering session like overrides and
+        // preserving the strict non-fallback contract for Discovery.
+        if (target.playlistId.startsWith("ncm-mix:")) {
+            val mix = fetchWatchQueue(target).getOrElse { return@coroutineScope Result.failure(it) }
+            val heard = if (discovery) pick.exclude.toSet() + likedOverrides() else emptySet()
+            val station = if (discovery) {
+                assembleStationQueue(mix = mix, around = emptyList(), heard = heard, seedArtist = seedArtist)
+            } else {
+                mix.shuffled()
+            }
+            Log.d(TAG, "station ${pick.kind}: ncm-mix=${mix.size} kept=${station.size}")
+            return@coroutineScope selectStationQueue(
+                station = station,
+                mix = mix,
+                discovery = discovery,
+                kind = pick.kind,
+            )
+        }
+
+        val mixAsync = async { fetchWatchQueue(target) }
+        val history = fetchHistory()
         val seeds = history.take(SEED_POOL).shuffled().take(SEED_RADIOS)
         val radios = seeds.map { seed ->
             async {
-                YtMusicRepository.watchQueue(WatchTarget(playlistId = "RDAMVM${seed.videoId}", videoId = seed.videoId))
+                fetchWatchQueue(WatchTarget(playlistId = "RDAMVM${seed.videoId}", videoId = seed.videoId))
                     .getOrNull().orEmpty()
             }
         }
@@ -307,15 +339,12 @@ object TopPicks {
         }
         val around = radios.awaitAll().flatten()
 
-        val discovery = pick.kind == TopPickKind.DISCOVERY_STATION
         val liked = if (discovery) {
-            YtMusicRepository.likedVideoIds().getOrNull().orEmpty() +
-                LikeState.overrides.value.filterValues { it == LikeStatus.LIKE }.keys
+            fetchLikedIds() + likedOverrides()
         } else {
             emptySet()
         }
         val heard = if (discovery) history.mapTo(HashSet()) { it.videoId } + pick.exclude + liked else emptySet()
-        val seedArtist = pick.artistName?.takeIf { discovery }?.lowercase(Locale.ROOT)
         val station = assembleStationQueue(
             mix = mix,
             around = around,

@@ -3,11 +3,14 @@ package com.music.bitchord.data
 import com.music.bitchord.data.model.ArtistPage
 import com.music.bitchord.data.model.ArtistRef
 import com.music.bitchord.data.model.HomeShelf
+import com.music.bitchord.data.model.LikeStatus
 import com.music.bitchord.data.model.ShelfItem
 import com.music.bitchord.data.model.ShelfLayout
 import com.music.bitchord.data.model.Song
 import com.music.bitchord.data.model.TopPick
 import com.music.bitchord.data.model.TopPickKind
+import com.music.bitchord.data.model.WatchTarget
+import kotlinx.coroutines.runBlocking
 import kotlin.random.Random
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -316,5 +319,75 @@ class TopPicksTest {
             kind = TopPickKind.PERSONAL_STATION,
         )
         assertEquals(listOf("s1"), personalFallback.getOrNull()?.map { it.videoId })
+    }
+
+    @Test
+    fun freshStationSkipsOuterHistoryAndRadiosForNeteaseMixAndKeepsDiscoveryStrict() = runBlocking {
+        LikeState.clear()
+        try {
+            LikeState.set("liked-now", LikeStatus.LIKE)
+            val pick = TopPick(
+                kind = TopPickKind.DISCOVERY_STATION,
+                watch = WatchTarget(playlistId = "ncm-mix:discover"),
+                exclude = listOf("excluded-id"),
+            )
+            val requestedTargets = mutableListOf<String>()
+            var historyCalls = 0
+            var likedIdCalls = 0
+
+            val result = TopPicks.freshStation(
+                pick = pick,
+                target = pick.watch!!,
+                fetchWatchQueue = { target ->
+                    requestedTargets += target.playlistId
+                    Result.success(
+                        listOf(
+                            song("Override", ArtistRef("A", "ncmart:1"), id = "liked-now"),
+                            song("Excluded", ArtistRef("B", "ncmart:2"), id = "excluded-id"),
+                            song("Fresh", ArtistRef("C", "ncmart:3"), id = "fresh-1"),
+                        ),
+                    )
+                },
+                fetchHistory = {
+                    historyCalls++
+                    listOf(song("Hist", ArtistRef("H", "ncmart:9"), id = "h1"))
+                },
+                fetchLikedIds = {
+                    likedIdCalls++
+                    emptySet()
+                },
+            )
+            assertEquals(listOf("ncm-mix:discover"), requestedTargets)
+            assertEquals(0, historyCalls)
+            assertEquals(0, likedIdCalls)
+            assertEquals(listOf("fresh-1"), result.getOrNull()?.map { it.videoId })
+
+            // When LikeState overrides + exclude remove every song, Discovery fails without falling back.
+            val emptyResult = TopPicks.freshStation(
+                pick = pick,
+                target = pick.watch!!,
+                fetchWatchQueue = {
+                    Result.success(
+                        listOf(
+                            song("Override", ArtistRef("A", "ncmart:1"), id = "liked-now"),
+                            song("Excluded", ArtistRef("B", "ncmart:2"), id = "excluded-id"),
+                        ),
+                    )
+                },
+                fetchHistory = {
+                    historyCalls++
+                    emptyList()
+                },
+                fetchLikedIds = {
+                    likedIdCalls++
+                    emptySet()
+                },
+            )
+            assertTrue(emptyResult.isFailure)
+            assertEquals(0, historyCalls)
+            assertEquals(0, likedIdCalls)
+        } finally {
+            LikeState.clear()
+        }
     }
 }
