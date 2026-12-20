@@ -28,10 +28,14 @@ import com.music.bitchord.data.model.SongMenu
 import com.music.bitchord.data.model.TopPickMood
 import com.music.bitchord.data.model.SubscriptionState
 import com.music.bitchord.data.model.UserPlaylist
+import com.music.bitchord.data.model.WatchTarget
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -55,8 +59,27 @@ object NeteaseRepository {
 
     private const val ALBUM_PREFIX = "ncmal:"
     private const val ARTIST_PREFIX = "ncmart:"
+    internal const val ARTIST_RADIO_PREFIX = "ncmart-radio:"
+    internal const val ARTIST_SHUFFLE_PREFIX = "ncmart-shuffle:"
+    internal const val MIX_SUPERMIX = "ncm-mix:supermix"
+    internal const val MIX_DISCOVER = "ncm-mix:discover"
+    internal const val MIX_NEW_RELEASE = "ncm-mix:new-release"
+    private const val YT_RADIO_PREFIX = "RDAMVM"
     private const val LIKED_BROWSE = "VLLM"
     private const val LIKED_PREFIX = "ncm-liked"
+    private const val MOOD_PLAYLIST_CANDIDATES = 15
+    private const val MOOD_PLAYLISTS_TO_SCORE = 8
+    private const val MOOD_PLAYLIST_MAX_TRACKS = 120
+    private const val MOOD_QUEUE_LIMIT = 60
+    private const val NEW_RELEASE_MAX_AGE_MS = 180L * 24L * 60L * 60L * 1000L
+
+    private inline fun <T> runCatchingCancellable(block: () -> T): Result<T> = try {
+        Result.success(block())
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (failure: Throwable) {
+        Result.failure(failure)
+    }
 
     private val gateway: NeteaseGateway get() = NeteaseService.gateway()
 
@@ -96,42 +119,59 @@ object NeteaseRepository {
 
     private fun albumItem(raw: JsonObject): ShelfItem? = NeteaseParsing.albumItem(raw)
 
-    private suspend fun recommendedPlaylists(limit: Int = 20): List<ShelfItem> {
+    private suspend fun recommendedPlaylists(
+        limit: Int = 20,
+        client: NeteaseGateway = gateway,
+    ): List<ShelfItem> {
         val out = linkedMapOf<String, ShelfItem>()
         fun add(raw: JsonObject?) {
             raw?.let { NeteaseParsing.parsePlaylistItems(it) }.orEmpty().forEach { item ->
                 out.putIfAbsent(item.browseId ?: item.title, item)
             }
         }
-        add(runCatching { gateway.recommendResource() }.getOrNull())
-        if (out.size < 6) add(runCatching { gateway.personalizedPlaylists(limit) }.getOrNull())
-        if (out.size < 6) add(runCatching { gateway.toplist() }.getOrNull())
+        add(runCatching { client.recommendResource() }.getOrNull())
+        if (out.size < 6) add(runCatching { client.personalizedPlaylists(limit) }.getOrNull())
+        if (out.size < 6) add(runCatching { client.toplist() }.getOrNull())
         return out.values.take(limit)
     }
 
-    private suspend fun publicNewSongs(limit: Int = 30): List<Song> =
-        runCatching { NeteaseParsing.parseSongList(gateway.personalizedNewSongs(limit)) }.getOrDefault(emptyList())
+    private suspend fun publicNewSongs(limit: Int = 30, client: NeteaseGateway = gateway): List<Song> =
+        runCatching { NeteaseParsing.parseSongList(client.personalizedNewSongs(limit)) }.getOrDefault(emptyList())
 
-    private suspend fun topChartSongs(limit: Int = 30): List<Song> {
-        val top = runCatching { gateway.toplist() }.getOrNull() ?: return emptyList()
+    private suspend fun topChartSongs(limit: Int = 30, client: NeteaseGateway = gateway): List<Song> {
+        val top = runCatching { client.toplist() }.getOrNull() ?: return emptyList()
         val playlists = (top["list"] as? JsonArray).orEmpty().filterIsInstance<JsonObject>()
         for (playlist in playlists.take(4)) {
             val id = playlist.long("id").takeIf { it > 0 } ?: continue
-            val detail = runCatching { gateway.playlistDetail(id.toString()) }.getOrNull() ?: continue
-            val songs = playlistSongs(detail.obj("playlist"))
+            val detail = runCatching { client.playlistDetail(id.toString()) }.getOrNull() ?: continue
+            val songs = playlistSongs(detail.obj("playlist"), client)
             if (songs.isNotEmpty()) return songs.take(limit)
         }
         return emptyList()
     }
 
-    private suspend fun playlistSongs(playlist: JsonObject): List<Song> {
-        val tracks = playlist.array("tracks").filterIsInstance<JsonObject>()
-        if (tracks.isNotEmpty()) return songsOf(tracks)
-        val ids = playlist.array("trackIds").filterIsInstance<JsonObject>()
-            .mapNotNull { it.long("id").takeIf { value -> value > 0 } }
+    private suspend fun songsByIds(ids: List<Long>, client: NeteaseGateway = gateway): List<Song> {
+        if (ids.isEmpty()) return emptyList()
         return ids.chunked(500).flatMap { chunk ->
-            runCatching { songsOf(gateway.songDetail(chunk).array("songs")) }.getOrDefault(emptyList())
+            currentCoroutineContext().ensureActive()
+            runCatchingCancellable { songsOf(client.songDetail(chunk).array("songs")) }.getOrDefault(emptyList())
         }
+    }
+
+    private suspend fun playlistSongs(
+        playlist: JsonObject,
+        client: NeteaseGateway = gateway,
+        maxTracks: Int? = null,
+    ): List<Song> {
+        val tracks = playlist.array("tracks").filterIsInstance<JsonObject>()
+        if (tracks.isNotEmpty()) {
+            val limited = if (maxTracks != null) tracks.take(maxTracks.coerceAtLeast(0)) else tracks
+            return songsOf(limited)
+        }
+        val rawIds = playlist.array("trackIds").filterIsInstance<JsonObject>()
+            .mapNotNull { it.long("id").takeIf { value -> value > 0 } }
+        val ids = if (maxTracks != null) rawIds.take(maxTracks.coerceAtLeast(0)) else rawIds
+        return songsByIds(ids, client)
     }
 
     private fun playlistBrowseId(id: String) = id.removePrefix("VL")
@@ -328,12 +368,13 @@ object NeteaseRepository {
         browseId: String,
         params: String? = null,
         mood: String? = null,
+        client: NeteaseGateway = NeteaseService.gateway(),
     ): List<HomeShelf> {
         if (browseId.startsWith(NeteaseParsing.CHART_PREFIX)) {
             val id = browseId.removePrefix(NeteaseParsing.CHART_PREFIX)
-            val raw = runCatching { gateway.playlistDetail(id) }.getOrNull() ?: return emptyList()
+            val raw = runCatching { client.playlistDetail(id) }.getOrNull() ?: return emptyList()
             val playlist = raw.obj("playlist")
-            val songs = playlistSongs(playlist)
+            val songs = playlistSongs(playlist, client)
             if (songs.isEmpty()) return emptyList()
             return listOf(
                 HomeShelf(
@@ -346,8 +387,8 @@ object NeteaseRepository {
         }
         if (browseId.startsWith(NeteaseParsing.STYLE_PREFIX)) {
             val tagId = browseId.removePrefix(NeteaseParsing.STYLE_PREFIX)
-            val raw = runCatching { gateway.styleSongs(tagId, size = 50) }.getOrNull() ?: return emptyList()
-            val detail = runCatching { gateway.styleDetail(tagId) }.getOrNull()?.obj("data")
+            val raw = runCatching { client.styleSongs(tagId, size = 50) }.getOrNull() ?: return emptyList()
+            val detail = runCatching { client.styleDetail(tagId) }.getOrNull()?.obj("data")
             val songs = NeteaseParsing.parseSongList(raw)
             val shelves = mutableListOf<HomeShelf>()
             if (songs.isNotEmpty()) {
@@ -361,74 +402,121 @@ object NeteaseRepository {
         }
         // Top Picks mood cards and Find Your Mood tiles use YouTube's category
         // browse id plus a per-mood params token. Resolve that mood to its own
-        // NetEase tag/search recipe instead of handing every card the same
-        // recommended playlists.
+        // NetEase tag/playlist recipe anchored to the listener's taste profile.
         val query = if (browseId == TopPickMood.CATEGORY_BROWSE_ID || mood != null) {
             NeteaseMoodCatalog.queryForMood(mood) ?: NeteaseMoodCatalog.queryForParams(params)
         } else {
             NeteaseMoodCatalog.queryForParams(params)
         } ?: return emptyList()
-        return moodShelves(query)
+        return moodShelves(query, client)
     }
 
-    private suspend fun moodShelves(query: NeteaseMoodQuery): List<HomeShelf> {
-        val styleRaw = runCatching { gateway.styleList() }.getOrNull()
-        val matchedTags = styleRaw?.let { NeteaseParsing.matchStyleTags(it, query.tagNames, limit = 2) }.orEmpty()
-        val styleSongs = mutableListOf<Song>()
-        val matchedNames = mutableListOf<String>()
-        for (tag in matchedTags) {
-            val raw = runCatching { gateway.styleSongs(tag.id, size = 50) }.getOrNull() ?: continue
-            val songs = NeteaseParsing.parseSongList(raw)
-            if (songs.isNotEmpty()) {
-                matchedNames += tag.name
-                styleSongs += songs
+    private suspend fun moodShelves(
+        query: NeteaseMoodQuery,
+        client: NeteaseGateway = NeteaseService.gateway(),
+    ): List<HomeShelf> = coroutineScope {
+        val loggedIn = loggedInUid(client) != null
+        val styleJob = async {
+            val styleRaw = runCatchingCancellable { client.styleList() }.getOrNull()
+            val matchedTags = styleRaw?.let { NeteaseParsing.matchStyleTags(it, query.tagNames, limit = 2) }.orEmpty()
+            val songs = mutableListOf<Song>()
+            val names = mutableListOf<String>()
+            for (tag in matchedTags) {
+                currentCoroutineContext().ensureActive()
+                val raw = runCatchingCancellable { client.styleSongs(tag.id, size = 50) }.getOrNull() ?: continue
+                val list = NeteaseParsing.parseSongList(raw)
+                if (list.isNotEmpty()) {
+                    names += tag.name
+                    songs += list
+                }
+            }
+            names to songs.distinctBy { it.videoId }
+        }
+        // Strictly search playlists (type = 1000); never search track titles by mood word (type = 1).
+        val playlistsJob = async {
+            val pool = linkedMapOf<String, ShelfItem>()
+            for (term in query.searchTerms.take(2)) {
+                currentCoroutineContext().ensureActive()
+                val raw = runCatchingCancellable { client.search(term, 1000, 12) }.getOrNull() ?: continue
+                NeteaseParsing.parsePlaylistItems(raw.obj("result")).forEach { item ->
+                    item.browseId?.let { id -> pool.putIfAbsent(id, item) }
+                }
+                if (pool.size >= MOOD_PLAYLIST_CANDIDATES) break
+            }
+            pool.values.take(MOOD_PLAYLIST_CANDIDATES)
+        }
+        val recentJob = async { if (loggedIn) runCatchingCancellable { recentSongs(50, client) }.getOrDefault(emptyList()) else emptyList() }
+        val likedJob = async { if (loggedIn) runCatchingCancellable { likedSongs(client) }.getOrDefault(emptyList()) else emptyList() }
+        val dailyJob = async {
+            if (loggedIn) {
+                val raw = runCatchingCancellable { client.daily() }.getOrNull()
+                val daily = raw?.let { songsOf(it.array("daily")) }.orEmpty()
+                val forYou = raw?.let { songsOf(it.array("forYou")) }.orEmpty()
+                (daily + forYou).distinctBy { it.videoId }
+            } else {
+                emptyList()
             }
         }
-        val distinctStyleSongs = styleSongs.distinctBy { it.videoId }.take(60)
-        if (distinctStyleSongs.isNotEmpty()) {
-            val title = matchedNames.firstOrNull() ?: query.label
-            return listOf(
-                HomeShelf(
-                    title = title,
-                    subtitle = query.label.takeIf { it != title }.orEmpty(),
-                    items = distinctStyleSongs.map { it.toShelfItem(query.label) },
-                    layout = ShelfLayout.LIST,
-                ),
-            )
-        }
-        for (term in query.searchTerms) {
-            val raw = runCatching { gateway.search(term, 1, 30) }.getOrNull() ?: continue
-            val songs = songsOf(raw.obj("result").array("songs")).take(30)
-            if (songs.isNotEmpty()) {
-                return listOf(
-                    HomeShelf(
-                        title = term,
-                        subtitle = query.label,
-                        items = songs.map { it.toShelfItem(query.label) },
-                        layout = ShelfLayout.LIST,
-                    ),
-                )
+
+        val (matchedTagNames, styleSongs) = styleJob.await()
+        val candidates = playlistsJob.await()
+        val recent = recentJob.await()
+        val liked = likedJob.await()
+        val daily = dailyJob.await()
+        val profile = NeteaseRecommendations.buildTasteProfile(liked = liked, recent = recent, daily = daily)
+
+        // Pre-order candidates lightly by mood-term title hit (stable), then fetch details for top candidates.
+        val toInspect = candidates
+            .mapIndexed { index, item ->
+                val hit = query.tagNames.count { tag -> tag.isNotBlank() && item.title.contains(tag, ignoreCase = true) }
+                Triple(item, hit, index)
             }
-        }
-        val playlists = linkedMapOf<String, ShelfItem>()
-        for (term in query.searchTerms) {
-            val raw = runCatching { gateway.search(term, 1000, 20) }.getOrNull() ?: continue
-            val items = NeteaseParsing.parsePlaylistItems(raw.obj("result"))
-            items.forEach { item ->
-                item.browseId?.let { id -> playlists.putIfAbsent(id, item) }
+            .sortedWith(compareByDescending<Triple<ShelfItem, Int, Int>> { it.second }.thenBy { it.third })
+            .map { it.first }
+            .take(MOOD_PLAYLISTS_TO_SCORE)
+
+        val fetchedPlaylists = toInspect.map { item ->
+            async {
+                val id = item.browseId?.let(::numericId) ?: return@async null
+                val raw = runCatchingCancellable { client.playlistDetail(id) }.getOrNull() ?: return@async null
+                val playlist = raw.obj("playlist")
+                val tags = playlist.array("tags").mapNotNull { (it as? JsonPrimitive)?.contentOrNull }
+                val songs = playlistSongs(playlist, client, maxTracks = MOOD_PLAYLIST_MAX_TRACKS)
+                if (songs.isEmpty()) null else NeteaseRecommendations.MoodPlaylistCandidate(item, tags, songs)
             }
-            if (playlists.size >= 6) break
+        }.awaitAll().filterNotNull()
+
+        val rankedPlaylists = NeteaseRecommendations.rankMoodPlaylists(
+            candidates = fetchedPlaylists,
+            profile = profile,
+            moodTagNames = query.tagNames,
+        )
+        val personalSongs = (liked + daily).distinctBy { it.videoId }
+        val assembled = NeteaseRecommendations.assembleMoodQueue(
+            rankedPlaylists = rankedPlaylists,
+            styleSongs = styleSongs,
+            personalSongs = personalSongs,
+            profile = profile,
+            maxPerArtist = 2,
+            limit = MOOD_QUEUE_LIMIT,
+        )
+        if (assembled.isEmpty()) return@coroutineScope emptyList()
+
+        val topTitle = rankedPlaylists.firstOrNull()?.item?.title?.takeIf { !profile.isEmpty && it.isNotBlank() }
+        val shelfTitle = topTitle ?: matchedTagNames.firstOrNull() ?: query.label
+        val shelfSubtitle = if (shelfTitle == query.label) {
+            matchedTagNames.firstOrNull().orEmpty()
+        } else {
+            query.label
         }
-        if (playlists.isNotEmpty()) {
-            return listOf(
-                HomeShelf(
-                    title = query.label,
-                    subtitle = query.tagNames.firstOrNull().orEmpty(),
-                    items = playlists.values.take(12).toList(),
-                ),
-            )
-        }
-        return emptyList()
+        listOf(
+            HomeShelf(
+                title = shelfTitle,
+                subtitle = shelfSubtitle,
+                items = assembled.map { it.toShelfItem(query.label) },
+                layout = ShelfLayout.LIST,
+            ),
+        )
     }
 
     // ---- Search ----------------------------------------------------------
@@ -550,14 +638,8 @@ object NeteaseRepository {
         return array.mapNotNull { (it as? JsonPrimitive)?.longOrNull ?: (it as? JsonPrimitive)?.contentOrNull?.toLongOrNull() }
     }
 
-    suspend fun likedSongs(client: NeteaseGateway = NeteaseService.gateway()): List<Song> {
-        val ids = likedIds(client)
-        if (ids.isEmpty()) return emptyList()
-        val songs = ids.chunked(500).flatMap { chunk ->
-            runCatching { songsOf(client.songDetail(chunk).array("songs")) }.getOrDefault(emptyList())
-        }
-        return songs
-    }
+    suspend fun likedSongs(client: NeteaseGateway = NeteaseService.gateway()): List<Song> =
+        songsByIds(likedIds(client), client)
 
     suspend fun library(client: NeteaseGateway = NeteaseService.gateway()): LibraryPage = withContext(Dispatchers.IO) {
         val uid = loggedInUid(client)
@@ -582,8 +664,8 @@ object NeteaseRepository {
         LibraryPage(likedSongs = liked, librarySongs = emptyList(), shelves = shelves)
     }
 
-    suspend fun recentSongs(limit: Int = 50): List<Song> {
-        val raw = runCatching { gateway.recent(limit) }.getOrNull() ?: return emptyList()
+    suspend fun recentSongs(limit: Int = 50, client: NeteaseGateway = gateway): List<Song> {
+        val raw = runCatching { client.recent(limit) }.getOrNull() ?: return emptyList()
         return songsOf(raw.array("songs"))
     }
 
@@ -613,10 +695,52 @@ object NeteaseRepository {
 
     // ---- Detail pages ----------------------------------------------------
 
-    suspend fun browseSongs(browseId: String): YtMusicRepository.SongPage = withContext(Dispatchers.IO) {
+    suspend fun browseSongs(
+        browseId: String,
+        client: NeteaseGateway = NeteaseService.gateway(),
+    ): YtMusicRepository.SongPage = withContext(Dispatchers.IO) {
         when {
+            browseId == MIX_SUPERMIX -> {
+                val songs = personalMix(client)
+                YtMusicRepository.SongPage(
+                    songs = songs,
+                    continuation = null,
+                    owned = false,
+                    header = InnertubeParser.BrowseHeader(
+                        "Personal Station",
+                        "每日推荐 · 私人 FM · 喜欢与常听",
+                        songs.firstOrNull()?.thumbnailUrl,
+                    ),
+                )
+            }
+            browseId == MIX_DISCOVER -> {
+                val songs = discoveryMix(client)
+                YtMusicRepository.SongPage(
+                    songs = songs,
+                    continuation = null,
+                    owned = false,
+                    header = InnertubeParser.BrowseHeader(
+                        "Discovery Station",
+                        "基于你的口味探索未听过的新歌",
+                        songs.firstOrNull()?.thumbnailUrl,
+                    ),
+                )
+            }
+            browseId == MIX_NEW_RELEASE -> {
+                val songs = newReleaseMix(client)
+                YtMusicRepository.SongPage(
+                    songs = songs,
+                    continuation = null,
+                    owned = false,
+                    header = InnertubeParser.BrowseHeader(
+                        "New Release Mix",
+                        "你常听与关注歌手的新歌",
+                        songs.firstOrNull()?.thumbnailUrl,
+                    ),
+                )
+            }
             isPlaylistLiked(browseId) -> {
-                val songs = likedSongs()
+                val songs = likedSongs(client)
                 YtMusicRepository.SongPage(
                     songs = songs,
                     continuation = null,
@@ -627,7 +751,7 @@ object NeteaseRepository {
             }
             browseId.startsWith(ALBUM_PREFIX) -> {
                 val id = numericId(browseId) ?: error("无效专辑 ID")
-                val raw = gateway.album(id)
+                val raw = client.album(id)
                 val album = raw.obj("album")
                 val songs = songsOf(raw.array("songs").takeIf { it.isNotEmpty() } ?: album.array("songs"))
                 val artistName = (album["artists"] as? JsonArray).orEmpty()
@@ -642,7 +766,7 @@ object NeteaseRepository {
             }
             browseId.startsWith(ARTIST_PREFIX) -> {
                 val id = numericId(browseId) ?: error("无效歌手 ID")
-                val raw = gateway.artist(id)
+                val raw = client.artist(id)
                 YtMusicRepository.SongPage(
                     songs = songsOf(raw.array("songs")),
                     continuation = null,
@@ -655,19 +779,10 @@ object NeteaseRepository {
             }
             else -> {
                 val id = numericId(browseId) ?: error("无效歌单 ID")
-                val raw = gateway.playlistDetail(id)
+                val raw = client.playlistDetail(id)
                 val playlist = raw.obj("playlist")
-                val tracks = playlist.array("tracks").filterIsInstance<JsonObject>()
-                val songs = if (tracks.isNotEmpty()) {
-                    songsOf(tracks)
-                } else {
-                    val trackIds = playlist.array("trackIds").filterIsInstance<JsonObject>()
-                        .mapNotNull { it.long("id").takeIf { value -> value > 0 } }
-                    trackIds.chunked(500).flatMap { chunk ->
-                        runCatching { songsOf(gateway.songDetail(chunk).array("songs")) }.getOrDefault(emptyList())
-                    }
-                }
-                val uid = gateway.sessions.state.value.profile?.uid
+                val songs = playlistSongs(playlist, client)
+                val uid = client.sessions.state.value.profile?.uid
                 YtMusicRepository.SongPage(
                     songs = songs.map { it.copy(setVideoId = it.videoId) },
                     continuation = null,
@@ -684,7 +799,8 @@ object NeteaseRepository {
         }
     }
 
-    suspend fun allSongs(browseId: String): List<Song> = browseSongs(browseId).songs
+    suspend fun allSongs(browseId: String, client: NeteaseGateway = NeteaseService.gateway()): List<Song> =
+        browseSongs(browseId, client).songs
 
     suspend fun playlistOwned(browseId: String): Boolean? = runCatching {
         browseSongs(browseId).owned
@@ -708,10 +824,10 @@ object NeteaseRepository {
      * Every source here is anchored to the seed; unseeded generic radio endpoints are
      * deliberately left out so an enabled endless queue keeps following the current song.
      */
-    suspend fun radio(videoId: String): List<Song> {
+    suspend fun radio(videoId: String, client: NeteaseGateway = gateway): List<Song> {
         val seed = runCatching {
             val id = videoId.toLongOrNull()?.takeIf { it > 0 } ?: return@runCatching null
-            songsOf(gateway.songDetail(listOf(id)).array("songs")).firstOrNull()
+            songsOf(client.songDetail(listOf(id)).array("songs")).firstOrNull()
         }.getOrNull()
         val related = linkedMapOf<String, Song>()
         fun add(list: List<Song>) {
@@ -719,25 +835,245 @@ object NeteaseRepository {
                 if (item.videoId != videoId && item.title.isNotBlank()) related.putIfAbsent(item.videoId, item)
             }
         }
-        val loggedIn = gateway.sessions.state.value.let { it.loggedIn && !it.stale }
+        val loggedIn = client.sessions.state.value.let { it.loggedIn && !it.stale }
         // Only the logged-in "listen from this song" endpoint is anchored to the seed.
         // The anonymous /api/v1/radio/get (also privateRadio) ignores it completely and
         // returns an unrelated FM track, which used to land first in AutoPlay's queue.
         if (loggedIn) {
-            runCatching { gateway.radio(videoId, count = 30) }.getOrNull()
+            runCatching { client.radio(videoId, count = 30) }.getOrNull()
                 ?.let { add(NeteaseParsing.parseSongList(it)) }
         }
         if (related.size < 5) {
-            runCatching { gateway.simiSong(videoId, 30) }.getOrNull()
+            runCatching { client.simiSong(videoId, 30) }.getOrNull()
                 ?.let { add(NeteaseParsing.parseSongList(it)) }
         }
         if (related.size < 5 && seed != null && seed.title.isNotBlank()) {
             val query = listOf(seed.title, seed.artist).filter { it.isNotBlank() }.joinToString(" ")
-            runCatching { searchSongs(query, 30) }.getOrDefault(emptyList()).let(::add)
+            runCatching { songsOf(client.search(query, 1, 30).obj("result").array("songs")) }.getOrDefault(emptyList()).let(::add)
         }
-        if (related.size < 5) add(publicNewSongs(30))
-        if (related.size < 5) add(runCatching { topChartSongs(30) }.getOrDefault(emptyList()))
+        if (related.size < 5) add(publicNewSongs(30, client))
+        if (related.size < 5) add(runCatching { topChartSongs(30, client) }.getOrDefault(emptyList()))
         return (listOfNotNull(seed) + related.values).distinctBy { it.videoId }
+    }
+
+    /**
+     * Resolves a [WatchTarget] into a playable NetEase queue:
+     * - `RDAMVM<id>` (or blank playlist with `videoId`) → seed-anchored song radio
+     * - `ncmart-shuffle:<id>` → artist catalogue shuffled
+     * - `ncmart-radio:<id>` → artist top tracks blended with similar songs/artists
+     * - `ncm-mix:*` → personalized Supermix / Discovery / New Release mixes
+     * - everything else → regular playlist / album / artist browse queue
+     */
+    suspend fun watchQueue(
+        target: WatchTarget,
+        client: NeteaseGateway = NeteaseService.gateway(),
+    ): List<Song> {
+        val pid = target.playlistId
+        return when {
+            pid.startsWith(YT_RADIO_PREFIX) -> {
+                val songId = target.videoId?.takeIf(String::isNotBlank)
+                    ?: pid.removePrefix(YT_RADIO_PREFIX)
+                radio(songId, client)
+            }
+            pid.startsWith(ARTIST_SHUFFLE_PREFIX) -> {
+                val artistId = numericId(pid.removePrefix(ARTIST_SHUFFLE_PREFIX)) ?: error("无效歌手 ID")
+                artistShuffle(artistId, client)
+            }
+            pid.startsWith(ARTIST_RADIO_PREFIX) -> {
+                val artistId = numericId(pid.removePrefix(ARTIST_RADIO_PREFIX)) ?: error("无效歌手 ID")
+                artistRadio(artistId, client)
+            }
+            pid == MIX_SUPERMIX -> personalMix(client)
+            pid == MIX_DISCOVER -> discoveryMix(client)
+            pid == MIX_NEW_RELEASE -> newReleaseMix(client)
+            pid.isBlank() && !target.videoId.isNullOrBlank() -> radio(target.videoId!!, client)
+            else -> allSongs(pid, client)
+        }
+    }
+
+    private suspend fun artistShuffle(artistId: String, client: NeteaseGateway): List<Song> =
+        songsOf(client.artist(artistId).array("songs"))
+            .distinctBy { it.videoId }
+            .shuffled()
+
+    private suspend fun artistRadio(artistId: String, client: NeteaseGateway): List<Song> = coroutineScope {
+        val ownSongs = runCatching { songsOf(client.artist(artistId).array("songs")) }
+            .getOrDefault(emptyList())
+            .distinctBy { it.videoId }
+        val seedSongs = ownSongs.take(10).shuffled().take(3)
+        val simiSongsJob = seedSongs.map { seed ->
+            async {
+                runCatching { NeteaseParsing.parseSongList(client.simiSong(seed.videoId, 15)) }
+                    .getOrDefault(emptyList())
+            }
+        }
+        val similarArtistsJob = async {
+            runCatching { NeteaseParsing.parseArtistItems(client.simiArtist(artistId)) }
+                .getOrDefault(emptyList())
+                .filter { it.browseId != ARTIST_PREFIX + artistId }
+                .take(3)
+        }
+        val simiArtistSongs = similarArtistsJob.await().map { artist ->
+            async {
+                val id = artist.browseId?.let(::numericId) ?: return@async emptyList<Song>()
+                runCatching { songsOf(client.artist(id, limit = 10).array("songs")).take(5) }
+                    .getOrDefault(emptyList())
+            }
+        }.awaitAll().flatten()
+        val simiSongs = simiSongsJob.awaitAll().flatten()
+        val ownSample = ownSongs.shuffled().take(15)
+        val blended = (ownSample + simiSongs + simiArtistSongs).distinctBy { it.videoId }
+        val lead = ownSample.firstOrNull()
+        val rest = NeteaseRecommendations.capPerArtist(
+            songs = blended.filter { it.videoId != lead?.videoId }.shuffled(),
+            maxPerArtist = 3,
+            limit = 59,
+        )
+        listOfNotNull(lead) + rest
+    }
+
+    internal suspend fun personalMix(client: NeteaseGateway = NeteaseService.gateway()): List<Song> = coroutineScope {
+        val loggedIn = loggedInUid(client) != null
+        val dailyJob = async { runCatching { client.daily() }.getOrNull() }
+        val likedJob = async { if (loggedIn) runCatching { likedSongs(client) }.getOrDefault(emptyList()) else emptyList() }
+        val recentJob = async { if (loggedIn) runCatching { recentSongs(50, client) }.getOrDefault(emptyList()) else emptyList() }
+
+        val dailyRaw = dailyJob.await()
+        val daily = dailyRaw?.let { songsOf(it.array("daily")) }.orEmpty()
+        val forYou = dailyRaw?.let { songsOf(it.array("forYou")) }.orEmpty()
+        val liked = likedJob.await()
+        val recent = recentJob.await()
+
+        val assembled = NeteaseRecommendations.assemblePersonalMixQueue(
+            daily = daily,
+            forYou = forYou,
+            liked = liked,
+            recent = recent,
+        )
+        if (assembled.isNotEmpty()) return@coroutineScope assembled
+        publicNewSongs(30, client).ifEmpty { topChartSongs(30, client) }
+    }
+
+    internal suspend fun discoveryMix(client: NeteaseGateway = NeteaseService.gateway()): List<Song> = coroutineScope {
+        val loggedIn = loggedInUid(client) != null
+        val recentJob = async { if (loggedIn) runCatchingCancellable { recentSongs(100, client) }.getOrDefault(emptyList()) else emptyList() }
+        val likedJob = async {
+            if (!loggedIn) return@async emptyList<Long>() to emptyList<Song>()
+            val ids = runCatchingCancellable { likedIds(client) }.getOrDefault(emptyList())
+            val songs = songsByIds(ids, client)
+            ids to songs
+        }
+        val dailyJob = async { runCatchingCancellable { client.daily() }.getOrNull() }
+
+        val recent = recentJob.await()
+        val (likedIdList, liked) = likedJob.await()
+        val likedIdStrings = likedIdList.mapTo(HashSet()) { it.toString() }
+        val dailyRaw = dailyJob.await()
+        val daily = dailyRaw?.let { songsOf(it.array("daily")) }.orEmpty()
+        val forYou = dailyRaw?.let { songsOf(it.array("forYou")) }.orEmpty()
+
+        val excluded = recent.mapTo(HashSet()) { it.videoId } + likedIdStrings
+        val seeds = (recent.take(30) + liked.shuffled().take(20))
+            .distinctBy { it.videoId }
+            .shuffled()
+            .take(4)
+
+        val expanded = seeds.map { seed ->
+            async {
+                val simi = runCatching { NeteaseParsing.parseSongList(client.simiSong(seed.videoId, 20)) }
+                    .getOrDefault(emptyList())
+                val seedRadio = if (loggedIn) {
+                    runCatching { NeteaseParsing.parseSongList(client.radio(seed.videoId, count = 20)) }
+                        .getOrDefault(emptyList())
+                } else {
+                    emptyList()
+                }
+                simi + seedRadio
+            }
+        }.awaitAll().flatten()
+
+        val candidates = expanded + forYou + daily
+        val filtered = NeteaseRecommendations.assembleDiscoveryQueue(
+            candidates = candidates,
+            excludedIds = excluded,
+        )
+        if (filtered.isNotEmpty()) return@coroutineScope filtered
+        // Last-resort fallback only when every candidate was empty/unavailable.
+        val publicFallback = NeteaseRecommendations.assembleDiscoveryQueue(
+            candidates = publicNewSongs(40, client) + topChartSongs(40, client),
+            excludedIds = excluded,
+        )
+        publicFallback
+    }
+
+    internal suspend fun newReleaseMix(
+        client: NeteaseGateway = NeteaseService.gateway(),
+        nowMs: Long = System.currentTimeMillis(),
+    ): List<Song> = coroutineScope {
+        val uid = loggedInUid(client)
+        val recentJob = async { if (uid != null) runCatching { recentSongs(50, client) }.getOrDefault(emptyList()) else emptyList() }
+        val likedJob = async { if (uid != null) runCatching { likedSongs(client) }.getOrDefault(emptyList()) else emptyList() }
+        val dailyJob = async { runCatching { client.daily() }.getOrNull() }
+        val publicNewJob = async { publicNewSongs(30, client) }
+        val followedIdsJob = async {
+            if (uid != null) {
+                val cached = NeteaseArtistCache.items(uid).map { it.id.toString() }
+                if (cached.isNotEmpty()) cached
+                else runCatching {
+                    NeteaseParsing.parseArtistSublist(client.artistSublist(limit = 50, offset = 0))
+                        .items.map { it.id.toString() }
+                }.getOrDefault(emptyList())
+            } else {
+                emptyList()
+            }
+        }
+
+        val recent = recentJob.await()
+        val liked = likedJob.await()
+        val followedIds = followedIdsJob.await()
+        val recentArtistIds = recent
+            .mapNotNull { it.artistId?.let(::numericId) }
+            .groupingBy { it }
+            .eachCount()
+            .entries
+            .sortedByDescending { it.value }
+            .map { it.key }
+        val targetArtistIds = (recentArtistIds + followedIds).distinct().take(8)
+
+        val releaseCutoffMs = nowMs - NEW_RELEASE_MAX_AGE_MS
+        val newestAlbums = targetArtistIds.map { artistId ->
+            async {
+                val raw = runCatching { client.artistAlbums(artistId, limit = 5) }.getOrNull() ?: return@async emptyList<String>()
+                raw.array("hotAlbums")
+                    .filterIsInstance<JsonObject>()
+                    .filter { it.long("publishTime") >= releaseCutoffMs }
+                    .sortedByDescending { it.long("publishTime") }
+                    .take(2)
+                    .mapNotNull { it.long("id").takeIf { id -> id > 0 }?.toString() }
+            }
+        }.awaitAll().flatten().distinct().take(10)
+
+        val artistNewTracks = newestAlbums.map { albumId ->
+            async {
+                val raw = runCatching { client.album(albumId) }.getOrNull() ?: return@async emptyList<Song>()
+                val songs = songsOf(raw.array("songs").takeIf { it.isNotEmpty() } ?: raw.obj("album").array("songs"))
+                songs.take(3)
+            }
+        }.awaitAll().flatten()
+
+        val dailyRaw = dailyJob.await()
+        val daily = dailyRaw?.let { songsOf(it.array("daily")) }.orEmpty()
+        val publicNew = publicNewJob.await()
+        val preferredArtistKeys = buildSet {
+            recent.forEach { addAll(NeteaseRecommendations.artistKeys(it)) }
+            liked.forEach { addAll(NeteaseRecommendations.artistKeys(it)) }
+            followedIds.forEach { add(ARTIST_PREFIX + it) }
+        }
+        NeteaseRecommendations.assembleNewReleaseQueue(
+            artistNewTracks = artistNewTracks,
+            fallbackNewTracks = (daily + publicNew).distinctBy { it.videoId },
+            preferredArtistKeys = preferredArtistKeys,
+        )
     }
 
     suspend fun trackLinks(videoId: String): Song {
@@ -754,7 +1090,13 @@ object NeteaseRepository {
         val info = client.artist(id)
         val albumsRaw = runCatching { client.artistAlbums(id) }.getOrNull()
         val albums = (albumsRaw?.array("hotAlbums") ?: JsonArray(emptyList()))
-            .filterIsInstance<JsonObject>().mapNotNull(::albumItem)
+            .filterIsInstance<JsonObject>()
+            .sortedByDescending { it.long("publishTime") }
+            .mapNotNull(::albumItem)
+        val similarRaw = runCatching { client.simiArtist(id) }.getOrNull()
+        val similarArtists = similarRaw?.let { NeteaseParsing.parseArtistItems(it) }
+            .orEmpty()
+            .filter { it.browseId != ARTIST_PREFIX + id }
         val songs = songsOf(info.array("songs"))
         val desc = runCatching {
             client.artistDesc(id).array("introduction").filterIsInstance<JsonObject>()
@@ -765,14 +1107,20 @@ object NeteaseRepository {
         val uid = loggedInUid(client)
         val subscribed = artistSubscribed(client, uid, id)
         if (uid != null) NeteaseArtistCache.rememberArtist(uid, id.toLong(), name.orEmpty(), thumbnail)
+        val sections = buildList {
+            if (albums.isNotEmpty()) add(HomeShelf("专辑", albums))
+            if (similarArtists.isNotEmpty()) add(HomeShelf("相似歌手", similarArtists))
+        }
         return ArtistPage(
             songs = songs,
             moreSongsBrowseId = null,
-            sections = if (albums.isEmpty()) emptyList() else listOf(HomeShelf("专辑", albums)),
+            sections = sections,
             thumbnailUrl = thumbnail,
             name = name,
             description = desc,
             subscription = SubscriptionState(id, subscribed = subscribed),
+            radio = WatchTarget(playlistId = ARTIST_RADIO_PREFIX + id),
+            shuffle = WatchTarget(playlistId = ARTIST_SHUFFLE_PREFIX + id),
         )
     }
 
@@ -794,9 +1142,44 @@ object NeteaseRepository {
         return results.firstOrNull { it.item.title.equals(name, ignoreCase = true) || it.item.title.trim() == name.trim() }?.item?.browseId
     }
 
-    suspend fun mixedForYou(): List<ShelfItem> = recommendedPlaylists(20)
+    suspend fun mixedForYou(client: NeteaseGateway = NeteaseService.gateway()): List<ShelfItem> {
+        val covers = runCatching { recommendedPlaylists(3, client) }.getOrDefault(emptyList())
+            .map { it.thumbnailUrl }
+        return listOf(
+            ShelfItem(
+                title = "Personal Station",
+                subtitle = "每日推荐 · 私人 FM · 喜欢与常听",
+                thumbnailUrl = covers.getOrNull(0),
+                videoId = null,
+                browseId = MIX_SUPERMIX,
+            ),
+            ShelfItem(
+                title = "Discovery Station",
+                subtitle = "基于你的口味探索未听过的新歌",
+                thumbnailUrl = covers.getOrNull(1),
+                videoId = null,
+                browseId = MIX_DISCOVER,
+            ),
+            ShelfItem(
+                title = "New Release Mix",
+                subtitle = "你常听与关注歌手的新歌",
+                thumbnailUrl = covers.getOrNull(2),
+                videoId = null,
+                browseId = MIX_NEW_RELEASE,
+            ),
+        )
+    }
 
-    suspend fun mixedForYouKeyed(): List<KeyedMix> = mixedForYou().map { KeyedMix(it, it.title) }
+    suspend fun mixedForYouKeyed(client: NeteaseGateway = NeteaseService.gateway()): List<KeyedMix> =
+        mixedForYou(client).map { item ->
+            val key = when (item.browseId) {
+                MIX_SUPERMIX -> "My Supermix"
+                MIX_DISCOVER -> "Discover Mix"
+                MIX_NEW_RELEASE -> "New Release Mix"
+                else -> item.title
+            }
+            KeyedMix(item, key)
+        }
 
     // ---- Writes ----------------------------------------------------------
 

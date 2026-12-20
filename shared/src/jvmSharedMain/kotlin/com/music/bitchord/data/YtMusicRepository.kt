@@ -1270,10 +1270,15 @@ object YtMusicRepository {
      * built for the listener rather than picked by them.
      */
     suspend fun watchQueue(target: WatchTarget): Result<List<Song>> = call("watch:${target.playlistId}") {
-        return@call NeteaseRepository.allSongs(target.playlistId)
+        return@call NeteaseRepository.watchQueue(target)
         InnertubeParser.parseWatchQueue(
             Innertube.nextPlaylist(target.playlistId, target.videoId, target.params),
         ).filterNot { it.isVideo }
+    }
+
+    /** Ids of songs the listener has explicitly liked, used to keep Discovery stations fresh. */
+    suspend fun likedVideoIds(): Result<Set<String>> = call("likedIds") {
+        NeteaseRepository.likedIds().mapTo(HashSet()) { it.toString() }
     }
 
     /**

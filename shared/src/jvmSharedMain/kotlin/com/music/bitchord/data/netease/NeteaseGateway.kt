@@ -256,6 +256,14 @@ class NeteaseGateway(val transport: NeteaseTransport) {
             data("songid" to songId, "limit" to limit.toString(), "offset" to "0"),
         )
 
+    /** Similar artists discovery endpoint; caller degrades gracefully if unavailable. */
+    suspend fun simiArtist(artistId: String): JsonObject =
+        official(
+            "/api/discovery/simiArtist",
+            data("artistid" to artistId),
+            web = true,
+        )
+
     /** Private FM batch; requires NetEase login. */
     suspend fun privateRadio(count: Int = 20): JsonObject =
         official(

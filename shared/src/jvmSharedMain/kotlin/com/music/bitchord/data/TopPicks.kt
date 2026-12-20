@@ -4,6 +4,7 @@ import com.music.bitchord.data.DebugLog as Log
 import com.music.bitchord.data.model.ArtistPage
 import com.music.bitchord.data.model.ArtistRef
 import com.music.bitchord.data.model.HomeShelf
+import com.music.bitchord.data.model.LikeStatus
 import com.music.bitchord.data.model.ShelfItem
 import com.music.bitchord.data.model.Song
 import com.music.bitchord.data.model.TopPick
@@ -282,6 +283,14 @@ object TopPicks {
      * the seed artist, when it's built off an artist's Mix rather than
      * Discover Mix), so what it adds stays new to the listener.
      */
+    /** Matches YouTube channel ids (`UC…`) and NetEase artist browse ids (`ncmart:<id>`). */
+    internal fun isArtistBrowseId(id: String?): Boolean =
+        id != null && (id.startsWith("UC") || (id.startsWith("ncmart:") && id.length > "ncmart:".length))
+
+    /** Matches YouTube release browse ids (`MPRE…`) and NetEase album browse ids (`ncmal:<id>`). */
+    internal fun isAlbumBrowseId(id: String?): Boolean =
+        id != null && (id.startsWith("MPRE") || (id.startsWith("ncmal:") && id.length > "ncmal:".length))
+
     private suspend fun freshStation(pick: TopPick, target: WatchTarget): Result<List<Song>> = coroutineScope {
         val mixAsync = async { YtMusicRepository.watchQueue(target) }
         val history = YtMusicRepository.recentHistory().getOrNull().orEmpty()
@@ -299,24 +308,54 @@ object TopPicks {
         val around = radios.awaitAll().flatten()
 
         val discovery = pick.kind == TopPickKind.DISCOVERY_STATION
-        val heard = if (discovery) history.mapTo(HashSet()) { it.videoId } + pick.exclude else emptySet()
+        val liked = if (discovery) {
+            YtMusicRepository.likedVideoIds().getOrNull().orEmpty() +
+                LikeState.overrides.value.filterValues { it == LikeStatus.LIKE }.keys
+        } else {
+            emptySet()
+        }
+        val heard = if (discovery) history.mapTo(HashSet()) { it.videoId } + pick.exclude + liked else emptySet()
         val seedArtist = pick.artistName?.takeIf { discovery }?.lowercase(Locale.ROOT)
+        val station = assembleStationQueue(
+            mix = mix,
+            around = around,
+            heard = heard,
+            seedArtist = seedArtist,
+        )
+        Log.d(TAG, "station ${pick.kind}: mix=${mix.size} radios=${seeds.size} kept=${station.size}")
+        selectStationQueue(station = station, mix = mix, discovery = discovery, kind = pick.kind)
+    }
+
+    internal fun selectStationQueue(
+        station: List<Song>,
+        mix: List<Song>,
+        discovery: Boolean,
+        kind: TopPickKind,
+    ): Result<List<Song>> = when {
+        station.size >= MIN_FILTERED_QUEUE -> Result.success(station)
+        discovery && station.isNotEmpty() -> Result.success(station)
+        discovery -> Result.failure(IllegalStateException("$kind came back empty after filtering"))
+        mix.isNotEmpty() -> Result.success(mix.shuffled())
+        else -> Result.failure(IllegalStateException("$kind came back empty"))
+    }
+
+    internal fun assembleStationQueue(
+        mix: List<Song>,
+        around: List<Song>,
+        heard: Set<String> = emptySet(),
+        seedArtist: String? = null,
+        random: Random = Random.Default,
+    ): List<Song> {
         fun keep(song: Song): Boolean =
             song.videoId !in heard &&
                 (seedArtist == null || !song.artist.lowercase(Locale.ROOT).contains(seedArtist))
-        val core = mix.filter(::keep).shuffled().take(STATION_FROM_MIX)
+        val core = mix.filter(::keep).shuffled(random).take(STATION_FROM_MIX)
         val coreIds = core.mapTo(HashSet()) { it.videoId }
         val extra = around.filter { keep(it) && it.videoId !in coreIds }
             .distinctBy { it.videoId }
-            .shuffled()
+            .shuffled(random)
             .take(STATION_SIZE - core.size)
-        val station = (core + extra).shuffled()
-        Log.d(TAG, "station ${pick.kind}: mix=${mix.size} core=${core.size} radios=${seeds.size} extra=${extra.size}")
-        when {
-            station.size >= MIN_FILTERED_QUEUE -> Result.success(station)
-            mix.isNotEmpty() -> Result.success(mix.shuffled())
-            else -> Result.failure(IllegalStateException("${pick.kind} came back empty"))
-        }
+        return (core + extra).shuffled(random)
     }
 
     /** History tracks a station's extra radios are seeded from: the recent end of it. */
@@ -327,7 +366,7 @@ object TopPicks {
 
     // ---- Cards --------------------------------------------------------------
 
-    private class ArtistCard(val page: ArtistPage, val browseId: String) {
+    internal class ArtistCard(val page: ArtistPage, val browseId: String) {
         val name: String get() = page.name.orEmpty()
 
         /**
@@ -342,7 +381,7 @@ object TopPicks {
         val related: Map<String, String> by lazy {
             val own = normalizedArtistName(name)
             page.sections
-                .firstOrNull { shelf -> shelf.items.isNotEmpty() && shelf.items.all { it.browseId?.startsWith("UC") == true } }
+                .firstOrNull { shelf -> shelf.items.isNotEmpty() && shelf.items.all { isArtistBrowseId(it.browseId) } }
                 ?.items.orEmpty()
                 .filter { it.browseId != browseId }
                 .filter { normalizedArtistName(it.title).let { key -> key.isNotEmpty() && key != own } }
@@ -377,16 +416,16 @@ object TopPicks {
         }.awaitAll().filterNotNull().toMap()
     }
 
-    private fun latestRelease(
+    internal fun latestRelease(
         artists: List<ArtistCard>,
         shownPicks: Set<String> = emptySet(),
     ): TopPick? {
         data class Candidate(val rank: Int, val artist: ArtistCard, val item: ShelfItem, val year: Int, val single: Boolean)
         val candidates = artists.flatMapIndexed { rank, artist ->
-            // The release shelves are the ones of albums (MPRE… pages). Each is
-            // newest first, so only its lead card is a candidate.
+            // The release shelves are the ones of albums (MPRE… or ncmal:… pages).
+            // Each is newest first, so only its lead card is a candidate.
             artist.page.sections
-                .mapNotNull { shelf -> shelf.items.firstOrNull()?.takeIf { it.browseId?.startsWith("MPRE") == true } }
+                .mapNotNull { shelf -> shelf.items.firstOrNull()?.takeIf { isAlbumBrowseId(it.browseId) } }
                 .map { item ->
                     Candidate(rank, artist, item, yearOf(item.subtitle), SINGLE.containsMatchIn(item.subtitle))
                 }
@@ -504,10 +543,11 @@ object TopPicks {
     ): List<ArtistRef> {
         val scores = LinkedHashMap<String, Pair<String, Double>>()
         fun credit(id: String?, name: String, weight: Double) {
-            if (id == null || !id.startsWith("UC") || name.isBlank()) return
+            if (!isArtistBrowseId(id) || name.isBlank()) return
             if (name.equals("Various Artists", ignoreCase = true)) return
-            val (_, score) = scores[id] ?: (name to 0.0)
-            scores[id] = name to score + weight
+            val key = id!!
+            val (_, score) = scores[key] ?: (name to 0.0)
+            scores[key] = name to score + weight
         }
         // The account's history is the strongest signal: every row counts
         // once, with a little extra the more recent it is.
@@ -555,17 +595,18 @@ object TopPicks {
     ): Map<String, Double> {
         val next = LinkedHashMap<String, Double>()
         previous.forEach { (id, score) ->
-            if (id.startsWith("UC") && score > 0.0) next[id] = score * AFFINITY_DECAY
+            if (isArtistBrowseId(id) && score > 0.0) next[id] = score * AFFINITY_DECAY
         }
         history.forEachIndexed { index, song ->
             val id = song.artists.firstOrNull { it.browseId != null }?.browseId
                 ?: song.artistId
-            if (id == null || !id.startsWith("UC")) return@forEachIndexed
+            if (!isArtistBrowseId(id)) return@forEachIndexed
+            val key = id!!
             val recency = 1.0 - index.toDouble() / history.size.coerceAtLeast(1)
-            next[id] = (next[id] ?: 0.0) + 1.0 + recency * 0.75
+            next[key] = (next[key] ?: 0.0) + 1.0 + recency * 0.75
         }
         local.artists.forEachIndexed { index, artist ->
-            val id = artist.browseId?.takeIf { it.startsWith("UC") } ?: return@forEachIndexed
+            val id = artist.browseId?.takeIf(::isArtistBrowseId) ?: return@forEachIndexed
             val position = (local.artists.size - index).toDouble()
             val plays = local.artistPlays[id]?.coerceAtMost(PLAYS_CAP)?.toDouble() ?: 0.0
             next[id] = (next[id] ?: 0.0) + position * 0.5 + plays * 0.2
@@ -590,7 +631,7 @@ object TopPicks {
     ): List<String> {
         val fresh = buildList {
             addAll(picks.map(::pickSignature))
-            addAll(artists.mapNotNull { it.browseId?.takeIf { id -> id.startsWith("UC") } }
+            addAll(artists.mapNotNull { it.browseId?.takeIf(::isArtistBrowseId) }
                 .map { ARTIST_PREFIX + it })
         }
         return (fresh + previous).distinct().take(RECENT_LIMIT)
@@ -598,26 +639,31 @@ object TopPicks {
 
     // ---- Mixes --------------------------------------------------------------
 
-    private enum class Mix { SUPERMIX, DISCOVER, NEW_RELEASE }
+    internal enum class Mix { SUPERMIX, DISCOVER, NEW_RELEASE }
 
     /**
-     * The account's mixes. All of them are `RDTMAK…` playlists, so the id says
-     * "a mix" but not which; the title does, in English. In another interface
-     * language only the Supermix is placed, as the lead mix, which is where
-     * YouTube puts it.
+     * The account's mixes: YouTube's `RDTMAK…` playlists or NetEase's semantic
+     * `ncm-mix:*` stations. Regular all-digit NetEase playlists on Home are
+     * ignored so generic recommended playlists cannot masquerade as personal mixes.
      */
     private suspend fun findMixes(homeShelves: List<HomeShelf>): Map<Mix, ShelfItem> {
         val onHome = homeShelves.flatMap { it.items }.filter { it.isMix() }
         val mixes = onHome.takeIf { it.isNotEmpty() }
             ?: YtMusicRepository.mixedForYou().getOrNull().orEmpty().filter { it.isMix() }
+        return classifyMixes(mixes)
+    }
+
+    internal fun classifyMixes(items: List<ShelfItem>): Map<Mix, ShelfItem> {
+        val mixes = items.filter { it.isMix() }
         if (mixes.isEmpty()) return emptyMap()
         val found = mutableMapOf<Mix, ShelfItem>()
         mixes.forEach { item ->
+            val id = item.browseId?.removePrefix("VL").orEmpty()
             val title = item.title.lowercase(Locale.ROOT)
             val kind = when {
-                "supermix" in title -> Mix.SUPERMIX
-                "discover" in title -> Mix.DISCOVER
-                "new release" in title -> Mix.NEW_RELEASE
+                id == "ncm-mix:supermix" || "supermix" in title || "personal station" in title -> Mix.SUPERMIX
+                id == "ncm-mix:discover" || "discover" in title -> Mix.DISCOVER
+                id == "ncm-mix:new-release" || "new release" in title -> Mix.NEW_RELEASE
                 else -> null
             }
             if (kind != null) found.putIfAbsent(kind, item)
@@ -630,8 +676,8 @@ object TopPicks {
         return found
     }
 
-    private fun ShelfItem.isMix(): Boolean =
-        browseId?.removePrefix("VL")?.let { it.startsWith("RDTMAK") || it.all(Char::isDigit) } == true
+    internal fun ShelfItem.isMix(): Boolean =
+        browseId?.removePrefix("VL")?.let { it.startsWith("RDTMAK") || it.startsWith("ncm-mix:") } == true
 
     private fun ShelfItem.watchTarget(): WatchTarget? =
         browseId?.removePrefix("VL")?.let { WatchTarget(playlistId = it) }

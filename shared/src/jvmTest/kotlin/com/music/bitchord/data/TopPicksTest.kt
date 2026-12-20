@@ -1,5 +1,6 @@
 package com.music.bitchord.data
 
+import com.music.bitchord.data.model.ArtistPage
 import com.music.bitchord.data.model.ArtistRef
 import com.music.bitchord.data.model.HomeShelf
 import com.music.bitchord.data.model.ShelfItem
@@ -10,6 +11,8 @@ import com.music.bitchord.data.model.TopPickKind
 import kotlin.random.Random
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
 class TopPicksTest {
@@ -161,5 +164,157 @@ class TopPicksTest {
             preUsed = setOf("adele"),
         )
         assertEquals(listOf(null, "Coldplay"), kept.map { it.artistName })
+    }
+
+    @Test
+    fun neteaseArtistIdsEnterRankingAffinityAndRelatedArtists() {
+        val ranked = TopPicks.rankArtists(
+            history = listOf(
+                song("t1", ArtistRef("NetEase A", "ncmart:101")),
+                song("t2", ArtistRef("NetEase A", "ncmart:101")),
+                song("t3", ArtistRef("YouTube B", "UC_yt")),
+                song("t4", ArtistRef("Empty prefix", "ncmart:")),
+            ),
+            local = listOf(ArtistRef("NetEase Local", "ncmart:202")),
+            affinity = mapOf("ncmart:202" to 20.0),
+        )
+        assertEquals(listOf("ncmart:202", "ncmart:101", "UC_yt"), ranked.map { it.browseId })
+
+        val nextAffinity = TopPicks.updateAffinity(
+            previous = mapOf("ncmart:old" to 10.0),
+            history = listOf(song("t5", ArtistRef("Played", "ncmart:303"))),
+            local = TopPicks.LocalTaste(
+                artists = listOf(ArtistRef("Local", "ncmart:404")),
+                artistPlays = mapOf("ncmart:404" to 15),
+            ),
+        )
+        assertEquals(6.0, nextAffinity.getValue("ncmart:old"), 0.001)
+        assertTrue(nextAffinity.getValue("ncmart:303") >= 1.0)
+        assertTrue(nextAffinity.getValue("ncmart:404") > 0.0)
+
+        val page = ArtistPage(
+            songs = emptyList(),
+            moreSongsBrowseId = null,
+            name = "Seed Artist",
+            sections = listOf(
+                HomeShelf(
+                    title = "专辑",
+                    items = listOf(ShelfItem("Album", "2026", null, null, "ncmal:9001")),
+                ),
+                HomeShelf(
+                    title = "相似歌手",
+                    items = listOf(
+                        ShelfItem("Seed Artist", "歌手", null, null, "ncmart:101"),
+                        ShelfItem("Similar One", "歌手", null, null, "ncmart:102"),
+                        ShelfItem("Similar Two", "歌手", null, null, "ncmart:103"),
+                    ),
+                ),
+            ),
+        )
+        val card = TopPicks.ArtistCard(page, "ncmart:101")
+        assertEquals(mapOf("Similar One" to "ncmart:102", "Similar Two" to "ncmart:103"), card.related)
+    }
+
+    @Test
+    fun latestReleaseAcceptsNeteaseAlbumsAndPrefersNewerSingle() {
+        val page = ArtistPage(
+            songs = emptyList(),
+            moreSongsBrowseId = null,
+            name = "Artist",
+            sections = listOf(
+                HomeShelf(
+                    title = "专辑",
+                    items = listOf(
+                        ShelfItem("Old Album", "Artist · 2024", null, null, "ncmal:1"),
+                    ),
+                ),
+                HomeShelf(
+                    title = "最新单曲",
+                    items = listOf(
+                        ShelfItem("Fresh Single", "Single · Artist · 2026", null, null, "ncmal:2"),
+                    ),
+                ),
+            ),
+        )
+        val lead = TopPicks.latestRelease(listOf(TopPicks.ArtistCard(page, "ncmart:1")))
+        assertNotNull(lead)
+        assertEquals(TopPickKind.LATEST_RELEASE, lead.kind)
+        assertEquals("ncmal:2", lead.browseId)
+        assertEquals("Fresh Single", lead.title)
+    }
+
+    @Test
+    fun classifyMixesAcceptsSemanticNeteaseAndYoutubeMixesButRejectsRegularPlaylists() {
+        val items = listOf(
+            ShelfItem("普通推荐歌单", "", null, null, "VL123456"),
+            ShelfItem("另一个歌单", "", null, null, "789012"),
+            ShelfItem("Personal Station", "", null, null, "ncm-mix:supermix"),
+            ShelfItem("Discovery Station", "", null, null, "ncm-mix:discover"),
+            ShelfItem("New Release Mix", "", null, null, "ncm-mix:new-release"),
+        )
+        val mixes = TopPicks.classifyMixes(items)
+        assertEquals("ncm-mix:supermix", mixes[TopPicks.Mix.SUPERMIX]?.browseId)
+        assertEquals("ncm-mix:discover", mixes[TopPicks.Mix.DISCOVER]?.browseId)
+        assertEquals("ncm-mix:new-release", mixes[TopPicks.Mix.NEW_RELEASE]?.browseId)
+
+        assertTrue(TopPicks.classifyMixes(listOf(ShelfItem("大众歌单", "", null, null, "VL999999"))).isEmpty())
+        val ytMix = ShelfItem("My Supermix", "", null, null, "VLRDTMAK5uy_abc")
+        assertEquals(TopPickKind.PERSONAL_STATION, if (TopPicks.classifyMixes(listOf(ytMix)).containsKey(TopPicks.Mix.SUPERMIX)) TopPickKind.PERSONAL_STATION else null)
+    }
+
+    @Test
+    fun assembleStationQueueExcludesHeardLikedAndSeedArtist() {
+        val mix = listOf(
+            song("heard", ArtistRef("Other", "ncmart:2"), id = "s1"),
+            song("liked", ArtistRef("Other", "ncmart:2"), id = "s2"),
+            song("seed-artist", ArtistRef("Seed Name", "ncmart:1"), id = "s3"),
+            song("fresh-1", ArtistRef("New A", "ncmart:3"), id = "s4"),
+        )
+        val around = listOf(
+            song("around-heard", ArtistRef("Other", "ncmart:2"), id = "s1"),
+            song("around-fresh", ArtistRef("New B", "ncmart:4"), id = "s5"),
+            song("around-dup", ArtistRef("New A", "ncmart:3"), id = "s4"),
+        )
+        val queue = TopPicks.assembleStationQueue(
+            mix = mix,
+            around = around,
+            heard = setOf("s1", "s2"),
+            seedArtist = "seed name",
+            random = Random(3),
+        )
+        val ids = queue.map { it.videoId }.toSet()
+        assertEquals(setOf("s4", "s5"), ids)
+        assertFalse("s1" in ids)
+        assertFalse("s2" in ids)
+        assertFalse("s3" in ids)
+    }
+
+    @Test
+    fun selectStationQueueNeverFallsBackToUnfilteredMixForDiscovery() {
+        val rawMix = listOf(song("heard-only", ArtistRef("Artist", "ncmart:1"), id = "s1"))
+        val emptyDiscovery = TopPicks.selectStationQueue(
+            station = emptyList(),
+            mix = rawMix,
+            discovery = true,
+            kind = TopPickKind.DISCOVERY_STATION,
+        )
+        assertTrue(emptyDiscovery.isFailure)
+
+        val smallFresh = listOf(song("fresh", ArtistRef("New", "ncmart:2"), id = "s2"))
+        val partialDiscovery = TopPicks.selectStationQueue(
+            station = smallFresh,
+            mix = rawMix,
+            discovery = true,
+            kind = TopPickKind.DISCOVERY_STATION,
+        )
+        assertEquals(listOf("s2"), partialDiscovery.getOrNull()?.map { it.videoId })
+
+        val personalFallback = TopPicks.selectStationQueue(
+            station = emptyList(),
+            mix = rawMix,
+            discovery = false,
+            kind = TopPickKind.PERSONAL_STATION,
+        )
+        assertEquals(listOf("s1"), personalFallback.getOrNull()?.map { it.videoId })
     }
 }

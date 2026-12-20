@@ -205,13 +205,50 @@ internal object NeteaseParsing {
         val id = raw.long("id").takeIf { it > 0 } ?: return null
         val artists = ((raw["artists"] ?: raw["artist"]) as? JsonArray).orEmpty()
             .mapNotNull { (it as? JsonObject)?.text("name") }
+        val artistText = artists.joinToString(" / ").ifBlank { raw.obj("artist")?.text("name").orEmpty() }
+        val publishTime = raw.long("publishTime")
+        val year = if (publishTime > 0) {
+            java.time.Instant.ofEpochMilli(publishTime)
+                .atZone(java.time.ZoneOffset.UTC)
+                .year
+                .takeIf { it in 1900..2100 }
+        } else null
+        val rawType = raw.text("type")
+        val typeLabel = when {
+            rawType.contains("EP", ignoreCase = true) -> "EP"
+            rawType.contains("Single", ignoreCase = true) || rawType.contains("单曲") -> "Single"
+            else -> null
+        }
+        val subtitle = listOfNotNull(
+            typeLabel,
+            artistText.takeIf { it.isNotBlank() },
+            year?.toString(),
+        ).joinToString(" · ")
         return ShelfItem(
             title = raw.text("name"),
-            subtitle = artists.joinToString(" / ").ifBlank { raw.obj("artist")?.text("name").orEmpty() },
+            subtitle = subtitle,
             thumbnailUrl = image(raw.text("picUrl")),
             videoId = null,
             browseId = ALBUM_PREFIX + id,
         )
+    }
+
+    /** Parses artist rows from endpoints such as `/api/discovery/simiArtist`. */
+    fun parseArtistItems(raw: JsonObject): List<ShelfItem> {
+        val rows = (raw["artists"] as? JsonArray
+            ?: (raw["data"] as? JsonObject)?.array("artists")
+            ?: raw["data"] as? JsonArray).orEmpty()
+        return rows.filterIsInstance<JsonObject>().mapNotNull { artist ->
+            val id = artist.long("id").takeIf { it > 0 } ?: return@mapNotNull null
+            val name = artist.text("name").ifBlank { return@mapNotNull null }
+            ShelfItem(
+                title = name,
+                subtitle = "歌手",
+                thumbnailUrl = image(artist.text("picUrl").ifBlank { artist.text("img1v1Url") }),
+                videoId = null,
+                browseId = ARTIST_PREFIX + id,
+            )
+        }.distinctBy { it.browseId }
     }
 
     /**
