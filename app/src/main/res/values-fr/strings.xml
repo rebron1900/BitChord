@@ -1779,4 +1779,9 @@
     <string name="connect_addon_already">%1$s est déjà présente</string>
     <string name="connect_addon_failed">Impossible d’ajouter %1$s</string>
     <string name="connect_footer">Fonctionne sur le même réseau Wi-Fi ou Ethernet, sur le point d’accès de ce téléphone et en partage de connexion USB. Un PC associé se reconnecte tout seul, même après un redémarrage ou un changement d’adresse IP.</string>
+    <string name="building_station">Création de la station…</string>
+    <string name="check_for_updates">Rechercher des mises à jour</string>
+    <string name="checking_for_updates">Recherche des mises à jour…</string>
+    <string name="up_to_date">Vous êtes à jour</string>
+    <string name="update_check_failed">Impossible de vérifier les mises à jour : %1$s</string>
 </resources>

@@ -1773,4 +1773,9 @@
     <string name="connect_addon_already">%1$s ist bereits vorhanden</string>
     <string name="connect_addon_failed">%1$s konnte nicht hinzugefügt werden</string>
     <string name="connect_footer">Funktioniert im selben WLAN- oder Ethernet-Netzwerk, über den Hotspot dieses Telefons und per USB-Tethering. Ein gekoppelter PC verbindet sich von selbst wieder, auch nach einem Neustart oder einem Wechsel der IP-Adresse.</string>
+    <string name="building_station">Sender wird erstellt…</string>
+    <string name="check_for_updates">Nach Updates suchen</string>
+    <string name="checking_for_updates">Suche nach Updates…</string>
+    <string name="up_to_date">Du bist auf dem neuesten Stand</string>
+    <string name="update_check_failed">Suche nach Updates fehlgeschlagen: %1$s</string>
 </resources>

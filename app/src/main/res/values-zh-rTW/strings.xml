@@ -1744,4 +1744,9 @@
     <string name="connect_addon_already">%1$s已經存在</string>
     <string name="connect_addon_failed">無法新增%1$s</string>
     <string name="connect_footer">適用於相同的 Wi-Fi 或乙太網路、這支手機的熱點，以及 USB 網路共用。已配對的電腦會自動重新連線，即使重新啟動或 IP 位址變更後也一樣。</string>
+    <string name="building_station">正在產生歌單…</string>
+    <string name="check_for_updates">檢查更新</string>
+    <string name="checking_for_updates">正在檢查更新…</string>
+    <string name="up_to_date">目前已是最新版本</string>
+    <string name="update_check_failed">檢查更新失敗：%1$s</string>
 </resources>

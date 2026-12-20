@@ -1620,4 +1620,9 @@
     <string name="connect_addon_already">%1$s은(는) 이미 있습니다</string>
     <string name="connect_addon_failed">%1$s을(를) 추가할 수 없습니다</string>
     <string name="connect_footer">같은 Wi-Fi 또는 이더넷 네트워크, 이 휴대전화의 핫스팟, USB 테더링에서 작동합니다. 페어링한 PC는 다시 시작하거나 IP 주소가 바뀌어도 자동으로 다시 연결됩니다.</string>
+    <string name="building_station">스테이션 생성 중…</string>
+    <string name="check_for_updates">업데이트 확인</string>
+    <string name="checking_for_updates">업데이트 확인 중…</string>
+    <string name="up_to_date">최신 버전입니다</string>
+    <string name="update_check_failed">업데이트를 확인하지 못했습니다: %1$s</string>
 </resources>

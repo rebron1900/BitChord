@@ -1730,4 +1730,9 @@
     <string name="connect_addon_already">%1$s zaten burada</string>
     <string name="connect_addon_failed">%1$s eklenemedi</string>
     <string name="connect_footer">Aynı Wi-Fi veya Ethernet ağında, bu telefonun erişim noktasında ve USB üzerinden internet paylaşımında çalışır. Eşleştirilen bilgisayar, yeniden başlatma veya IP adresi değişikliğinden sonra bile kendiliğinden yeniden bağlanır.</string>
+    <string name="building_station">İstasyon oluşturuluyor…</string>
+    <string name="check_for_updates">Güncellemeleri denetle</string>
+    <string name="checking_for_updates">Güncellemeler denetleniyor…</string>
+    <string name="up_to_date">Güncel sürümü kullanıyorsunuz</string>
+    <string name="update_check_failed">Güncellemeler denetlenemedi: %1$s</string>
 </resources>

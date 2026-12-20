@@ -1541,4 +1541,9 @@
     <string name="webdav_disconnect_confirm_title">Remove WebDAV server?</string>
     <string name="webdav_disconnect_confirm_body">Automatic backup stops and the server, username and password are forgotten on this phone. The backup file already on the server is kept.</string>
     <string name="webdav_backup_footer">Saves settings and Replay listening history to bitchord-backup/bitchord-backup.json.gz in your WebDAV folder, keeping a daily copy for the last 7 days and a weekly copy for the last month. Sign-ins and passwords are never included.</string>
+    <string name="building_station">در حال ساخت ایستگاه…</string>
+    <string name="check_for_updates">بررسی به‌روزرسانی‌ها</string>
+    <string name="checking_for_updates">در حال بررسی به‌روزرسانی‌ها…</string>
+    <string name="up_to_date">برنامه به‌روز است</string>
+    <string name="update_check_failed">بررسی به‌روزرسانی ناموفق بود: %1$s</string>
 </resources>

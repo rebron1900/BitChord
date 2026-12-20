@@ -1750,4 +1750,9 @@
     <string name="connect_addon_already">%1$s ya está aquí</string>
     <string name="connect_addon_failed">No se pudo añadir %1$s</string>
     <string name="connect_footer">Funciona en la misma red Wi-Fi o Ethernet, en el punto de acceso de este teléfono y mediante anclaje por USB. Un PC vinculado se vuelve a conectar solo, incluso tras reiniciarse o cambiar de dirección IP.</string>
+    <string name="building_station">Creando emisora…</string>
+    <string name="check_for_updates">Buscar actualizaciones</string>
+    <string name="checking_for_updates">Buscando actualizaciones…</string>
+    <string name="up_to_date">Ya tienes la última versión</string>
+    <string name="update_check_failed">No se pudo buscar actualizaciones: %1$s</string>
 </resources>

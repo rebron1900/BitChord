@@ -1773,4 +1773,9 @@
     <string name="connect_addon_already">%1$s पहले से यहाँ है</string>
     <string name="connect_addon_failed">%1$s नहीं जोड़ा जा सका</string>
     <string name="connect_footer">यह उसी Wi-Fi या Ethernet नेटवर्क पर, इस फ़ोन के हॉटस्पॉट पर और USB टेदरिंग से काम करता है। पेयर किया गया PC रीस्टार्ट या IP पता बदलने के बाद भी अपने-आप दोबारा कनेक्ट हो जाता है।</string>
+    <string name="building_station">स्टेशन बनाया जा रहा है…</string>
+    <string name="check_for_updates">अपडेट जांचें</string>
+    <string name="checking_for_updates">अपडेट जांचे जा रहे हैं…</string>
+    <string name="up_to_date">आप नवीनतम संस्करण पर हैं</string>
+    <string name="update_check_failed">अपडेट जांचने में विफल: %1$s</string>
 </resources>

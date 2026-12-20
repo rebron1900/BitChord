@@ -130,6 +130,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.music.bitchord.auth.DiscordLoginScreen
 import com.music.bitchord.auth.SpotifyLoginScreen
@@ -455,6 +456,15 @@ internal fun <T> loadedWhole(songs: List<T>, continuation: String?): List<T> =
 
 
 class MainActivity : AppCompatActivity() {
+    override fun onStart() {
+        super.onStart()
+        // Retry automatic update checks on foreground return when the previous
+        // attempt failed or the success interval has elapsed.
+        lifecycleScope.launch {
+            AppUpdateChecker.checkIfDue()
+        }
+    }
+
     override fun onStop() {
         super.onStop()
         // Leaving the app (Home, Recents, Back to exit) is the silent backup
@@ -3424,6 +3434,7 @@ private fun BitChordApp(
                                 onEditProxy = { showProxyEditor = true },
                                 onConfirmBitPerfect = { confirmBitPerfect = it },
                                 onConfirmFixedVolume = { confirmFixedVolume = true },
+                                onShowUpdateDialog = { showUpdateDialog = true },
                                 contentPadding = listPadding,
                             )
                         } else if (page != null) {
@@ -6826,6 +6837,7 @@ private fun UpdateDialogHost(
             context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(update.releaseUrl)))
             onClose()
         },
+        hasDirectApk = update.apkUrl != null,
     )
 }
 

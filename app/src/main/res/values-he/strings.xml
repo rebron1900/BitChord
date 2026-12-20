@@ -1783,4 +1783,9 @@
     <string name="connect_addon_already">%1$s כבר נמצא כאן</string>
     <string name="connect_addon_failed">לא ניתן להוסיף את %1$s</string>
     <string name="connect_footer">פועל באותה רשת Wi-Fi או Ethernet, בנקודה החמה של הטלפון ובשיתוף אינטרנט דרך USB. מחשב משויך מתחבר מחדש בעצמו, גם אחרי הפעלה מחדש או שינוי כתובת IP.</string>
+    <string name="building_station">בונה תחנה…</string>
+    <string name="check_for_updates">בדיקת עדכונים</string>
+    <string name="checking_for_updates">בודק עדכונים…</string>
+    <string name="up_to_date">האפליקציה מעודכנת</string>
+    <string name="update_check_failed">בדיקת העדכונים נכשלה: %1$s</string>
 </resources>

@@ -16,6 +16,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -24,10 +26,14 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.Call
+import okhttp3.HttpUrl
+import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
 import java.io.IOException
+import java.net.SocketTimeoutException
 import java.security.MessageDigest
+import java.util.concurrent.TimeUnit
 
 /**
  * BitChord ships as a sideloaded APK off GitHub Releases rather than through
@@ -85,14 +91,37 @@ object AppUpdateChecker {
      */
     private const val UPDATE_CHECK_ENABLED = true
 
+    private const val GITHUB_REPO = "rebron1900/BitChord"
+    private const val RELEASES_PAGE_URL = "https://github.com/$GITHUB_REPO/releases"
+    private const val LATEST_RELEASE_PAGE_URL = "$RELEASES_PAGE_URL/latest"
     private const val RELEASES_URL =
-        "https://api.github.com/repos/rebron1900/BitChord/releases"
+        "https://api.github.com/repos/$GITHUB_REPO/releases"
     private const val LATEST_RELEASE_URL = "$RELEASES_URL/latest"
     /** Newest first; how far back the TV app looks for the last release that shipped it. */
     private const val RECENT_RELEASES_URL = "$RELEASES_URL?per_page=30"
     private const val TV_APK_PREFIX = "BitChordTV-"
 
+    /** Cooldown before retrying an automatic check after a failure. */
+    internal const val AUTO_RETRY_FAILURE_MS = 10 * 60_000L
+    /** Interval before rechecking automatically after a successful up-to-date check. */
+    internal const val AUTO_RECHECK_SUCCESS_MS = 6 * 60 * 60_000L
+
     private val json = Json { ignoreUnknownKeys = true }
+
+    private val checkMutex = Mutex()
+    @Volatile private var hasCheckedOnce = false
+    @Volatile private var lastCheckAtMs = 0L
+    @Volatile private var lastCheckSucceeded = false
+
+    /** Explicit outcome of an update check, so manual checks can report status or failure. */
+    sealed interface CheckResult {
+        data class UpdateAvailable(val info: UpdateInfo) : CheckResult
+        data object UpToDate : CheckResult
+        data class Failed(val reason: String) : CheckResult
+    }
+
+    private val _checking = MutableStateFlow(false)
+    val checking = _checking.asStateFlow()
 
     private val _available = MutableStateFlow<UpdateInfo?>(null)
     val available = _available.asStateFlow()
@@ -119,40 +148,235 @@ object AppUpdateChecker {
         val asset: UpdateAsset?,
     )
 
-    suspend fun check(): Unit = withContext(Dispatchers.IO) {
-        if (!UPDATE_CHECK_ENABLED) return@withContext
-        runCatching {
+    internal fun shouldRunAutoCheck(nowMs: Long = System.currentTimeMillis()): Boolean {
+        if (_available.value != null) return false
+        if (!hasCheckedOnce) return true
+        val interval = if (lastCheckSucceeded) AUTO_RECHECK_SUCCESS_MS else AUTO_RETRY_FAILURE_MS
+        return (nowMs - lastCheckAtMs) >= interval
+    }
+
+    /**
+     * Runs an automatic check only when none has succeeded recently and no
+     * failure cooldown is active. Safe to call from foreground lifecycle hooks.
+     */
+    suspend fun checkIfDue(): CheckResult? {
+        if (!UPDATE_CHECK_ENABLED || !shouldRunAutoCheck()) return null
+        return check(manual = false)
+    }
+
+    suspend fun check(manual: Boolean = false): CheckResult = withContext(Dispatchers.IO) {
+        if (!UPDATE_CHECK_ENABLED) return@withContext CheckResult.UpToDate
+        if (!manual && !checkMutex.tryLock()) {
+            return@withContext _available.value?.let { CheckResult.UpdateAvailable(it) }
+                ?: CheckResult.UpToDate
+        }
+        val runBody: () -> CheckResult = {
             val prefix = BuildConfig.UPDATE_APK_PREFIX
             val abis = Build.SUPPORTED_ABIS.toList()
             val isTv = prefix == TV_APK_PREFIX
-            val request = Request.Builder()
-                .url(if (isTv) RECENT_RELEASES_URL else LATEST_RELEASE_URL)
-                .build()
-            val body = Http.client.newCall(request).execute().use { response ->
-                if (!response.isSuccessful) null else response.body?.string()
-            } ?: return@runCatching
-            val parsed = json.parseToJsonElement(body)
-            val candidate = if (isTv) {
-                findTvUpdate(parsed as? JsonArray ?: return@runCatching, abis, prefix)
+            checkForUpdate(
+                isTv = isTv,
+                apiUrl = if (isTv) RECENT_RELEASES_URL else LATEST_RELEASE_URL,
+                latestPageUrl = LATEST_RELEASE_PAGE_URL,
+                currentVersion = BuildConfig.VERSION_NAME,
+                supportedAbis = abis,
+                prefix = prefix,
+                baseClient = Http.client,
+            )
+        }
+        try {
+            if (!manual) {
+                try {
+                    val result = runBody()
+                    applyCheckResult(result)
+                    result
+                } finally {
+                    checkMutex.unlock()
+                }
             } else {
-                val release = parsed as? JsonObject ?: return@runCatching
-                val tag = release["tag_name"]?.jsonPrimitive?.contentOrNull ?: return@runCatching
-                Candidate(release, tag.removePrefix("v"), selectUpdateApk(release, abis, prefix))
-            } ?: return@runCatching
-            val release = candidate.release
-            val url = release["html_url"]?.jsonPrimitive?.contentOrNull ?: return@runCatching
-            val asset = candidate.asset
-            if (isNewer(candidate.version, BuildConfig.VERSION_NAME)) {
-                _available.value = UpdateInfo(
+                checkMutex.withLock {
+                    _checking.value = true
+                    try {
+                        val result = runBody()
+                        applyCheckResult(result)
+                        result
+                    } finally {
+                        _checking.value = false
+                    }
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            val failed = CheckResult.Failed(e.message?.takeIf { it.isNotBlank() } ?: "Unexpected error")
+            applyCheckResult(failed)
+            failed
+        }
+    }
+
+    private fun applyCheckResult(result: CheckResult, nowMs: Long = System.currentTimeMillis()) {
+        hasCheckedOnce = true
+        lastCheckAtMs = nowMs
+        lastCheckSucceeded = result !is CheckResult.Failed
+        when (result) {
+            is CheckResult.UpdateAvailable -> _available.value = result.info
+            CheckResult.UpToDate -> _available.value = null
+            is CheckResult.Failed -> Unit
+        }
+    }
+
+    /**
+     * Checks GitHub Releases API first (to obtain release notes and exact APK
+     * metadata). On the phone build, if the API fails (403/429 rate limit,
+     * non-2xx, timeout, or invalid payload), falls back to the HTML
+     * `releases/latest` redirect so update discovery does not consume the
+     * anonymous API quota.
+     */
+    internal fun checkForUpdate(
+        isTv: Boolean,
+        apiUrl: String,
+        latestPageUrl: String,
+        currentVersion: String,
+        supportedAbis: List<String>,
+        prefix: String,
+        baseClient: OkHttpClient,
+    ): CheckResult {
+        val apiClient = baseClient.newBuilder()
+            .connectTimeout(8, TimeUnit.SECONDS)
+            .readTimeout(10, TimeUnit.SECONDS)
+            .callTimeout(15, TimeUnit.SECONDS)
+            .build()
+        val apiResult = fetchFromApi(apiClient, isTv, apiUrl, currentVersion, supportedAbis, prefix)
+        if (apiResult !is CheckResult.Failed || isTv) return apiResult
+
+        val redirectClient = apiClient.newBuilder()
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .build()
+        return fetchLatestFromWebRedirect(redirectClient, latestPageUrl, currentVersion, apiResult.reason)
+    }
+
+    private fun fetchFromApi(
+        client: OkHttpClient,
+        isTv: Boolean,
+        apiUrl: String,
+        currentVersion: String,
+        supportedAbis: List<String>,
+        prefix: String,
+    ): CheckResult {
+        val request = Request.Builder()
+            .url(apiUrl)
+            .header("Accept", "application/vnd.github+json")
+            .build()
+        val body = try {
+            client.newCall(request).execute().use { response ->
+                when {
+                    response.code == 403 || response.code == 429 ->
+                        return CheckResult.Failed("GitHub API rate limited (HTTP ${response.code})")
+                    !response.isSuccessful ->
+                        return CheckResult.Failed("GitHub API HTTP ${response.code}")
+                    else -> response.body?.string()
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: SocketTimeoutException) {
+            return CheckResult.Failed("Connection timed out")
+        } catch (e: IOException) {
+            return CheckResult.Failed(e.message?.takeIf { it.isNotBlank() } ?: "Network error")
+        }
+        if (body.isNullOrBlank()) return CheckResult.Failed("Empty release response")
+
+        val parsed = runCatching { json.parseToJsonElement(body) }.getOrElse {
+            return CheckResult.Failed("Invalid release response")
+        }
+        val candidate = if (isTv) {
+            val array = parsed as? JsonArray ?: return CheckResult.Failed("Invalid release list")
+            findTvUpdate(array, supportedAbis, prefix) ?: return CheckResult.UpToDate
+        } else {
+            val release = parsed as? JsonObject ?: return CheckResult.Failed("Invalid release payload")
+            val tag = release["tag_name"]?.jsonPrimitive?.contentOrNull
+                ?.takeIf { it.isNotBlank() }
+                ?: return CheckResult.Failed("Missing release tag")
+            Candidate(release, tag.removePrefix("v"), selectUpdateApk(release, supportedAbis, prefix))
+        }
+        val release = candidate.release
+        val url = release["html_url"]?.jsonPrimitive?.contentOrNull
+            ?.takeIf { it.isNotBlank() }
+            ?: return CheckResult.Failed("Missing release URL")
+        val asset = candidate.asset
+        return if (isNewer(candidate.version, currentVersion)) {
+            CheckResult.UpdateAvailable(
+                UpdateInfo(
                     version = candidate.version,
                     releaseUrl = url,
                     apkUrl = asset?.url,
                     apkSha256 = asset?.sha256,
                     apkSize = asset?.size,
                     notes = release["body"]?.jsonPrimitive?.contentOrNull,
-                )
+                ),
+            )
+        } else {
+            CheckResult.UpToDate
+        }
+    }
+
+    internal fun fetchLatestFromWebRedirect(
+        client: OkHttpClient,
+        latestPageUrl: String,
+        currentVersion: String,
+        apiFailureReason: String,
+    ): CheckResult {
+        val request = Request.Builder()
+            .url(latestPageUrl)
+            .build()
+        val targetUrl: HttpUrl? = try {
+            client.newCall(request).execute().use { response ->
+                when {
+                    response.isRedirect -> {
+                        val location = response.header("Location")
+                            ?.takeIf { it.isNotBlank() }
+                            ?: return CheckResult.Failed("$apiFailureReason; fallback missing redirect")
+                        request.url.resolve(location)
+                            ?: return CheckResult.Failed("$apiFailureReason; fallback invalid redirect")
+                    }
+                    response.isSuccessful -> response.request.url
+                    else -> return CheckResult.Failed("$apiFailureReason; fallback HTTP ${response.code}")
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: SocketTimeoutException) {
+            return CheckResult.Failed("$apiFailureReason; fallback timed out")
+        } catch (e: IOException) {
+            val fallbackReason = e.message?.takeIf { it.isNotBlank() } ?: "network error"
+            return CheckResult.Failed("$apiFailureReason; fallback $fallbackReason")
+        }
+        val tag = targetUrl?.let(::extractReleaseTagFromUrl)
+            ?: return CheckResult.Failed("$apiFailureReason; fallback missing tag")
+        val version = tag.removePrefix("v")
+        return if (isNewer(version, currentVersion)) {
+            CheckResult.UpdateAvailable(
+                UpdateInfo(
+                    version = version,
+                    releaseUrl = targetUrl.toString(),
+                    apkUrl = null,
+                    notes = null,
+                ),
+            )
+        } else {
+            CheckResult.UpToDate
+        }
+    }
+
+    internal fun extractReleaseTagFromUrl(url: HttpUrl): String? {
+        val segments = url.pathSegments
+        for (i in 0 until segments.size - 2) {
+            if (segments[i] == "releases" && segments[i + 1] == "tag") {
+                return segments[i + 2].takeIf { it.isNotBlank() }
             }
         }
+        return null
     }
 
     /**
@@ -531,7 +755,7 @@ object AppUpdateChecker {
      * the tag it was testing toward. Without this, a beta and the release it
      * matches compare equal and testers never get nudged onto the real build.
      */
-    private fun isNewer(latest: String, current: String): Boolean {
+    internal fun isNewer(latest: String, current: String): Boolean {
         val l = parseVersion(latest)
         val c = parseVersion(current)
         for (i in 0 until maxOf(l.parts.size, c.parts.size)) {

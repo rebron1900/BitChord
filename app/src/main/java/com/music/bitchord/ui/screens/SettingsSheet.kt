@@ -86,6 +86,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatDelegate
 import com.music.bitchord.data.lyrics.translationLanguageName
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -157,6 +158,7 @@ import com.music.bitchord.ui.components.thumbnailBorder
 import com.music.bitchord.ui.performance.resolvePerformanceRefreshRate
 import com.music.bitchord.ui.performance.supportedPerformanceRefreshRates
 import com.music.bitchord.data.model.Account
+import com.music.bitchord.data.AppUpdateChecker
 import com.music.bitchord.data.LocalMediaRepository
 import com.music.bitchord.data.NerdStats
 import com.music.bitchord.data.listentogether.ListenTogether
@@ -225,6 +227,8 @@ fun SettingsScreen(
     onConfirmBitPerfect: (BitPerfectMode) -> Unit,
     /** Asks before a DAC with no settable volume may play at full scale. */
     onConfirmFixedVolume: () -> Unit,
+    /** Opens the update dialog after a manual check finds a newer build. */
+    onShowUpdateDialog: () -> Unit = {},
     contentPadding: PaddingValues,
     modifier: Modifier = Modifier,
     /**
@@ -381,6 +385,9 @@ fun SettingsScreen(
     var showPerformanceWarning by remember { mutableStateOf(false) }
     var showPerformanceConfirmation by remember { mutableStateOf(false) }
     val backupScope = rememberCoroutineScope()
+    val updateScope = rememberCoroutineScope()
+    val updateAvailable by AppUpdateChecker.available.collectAsStateWithLifecycle()
+    val checkingUpdates by AppUpdateChecker.checking.collectAsStateWithLifecycle()
 
     val batterySettingsLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.StartActivityForResult(),
@@ -2162,6 +2169,51 @@ fun SettingsScreen(
                     title = appLanguageTitle,
                     subtitle = stringResource(languageDisplayNameRes(selectedLanguage)),
                     onClick = onAppLanguage,
+                )
+            }
+        }
+
+        if (section == null || searching) SearchableSettingsGroup(search) {
+            val checkUpdatesTitle = stringResource(R.string.check_for_updates)
+            val latestUpdate = updateAvailable
+            row(checkUpdatesTitle, "update", "version", "release", "check", "更新", "版本") {
+                SettingsRow(
+                    icon = SfIcons.Cached,
+                    title = checkUpdatesTitle,
+                    subtitle = when {
+                        checkingUpdates -> stringResource(R.string.checking_for_updates)
+                        latestUpdate != null -> stringResource(R.string.update_available, latestUpdate.version)
+                        else -> "v$version"
+                    },
+                    enabled = !checkingUpdates,
+                    trailing = if (checkingUpdates) {
+                        {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(18.dp),
+                                strokeWidth = 2.dp,
+                            )
+                        }
+                    } else {
+                        null
+                    },
+                    onClick = {
+                        if (AppUpdateChecker.checking.value) return@SettingsRow
+                        updateScope.launch {
+                            when (val result = AppUpdateChecker.check(manual = true)) {
+                                is AppUpdateChecker.CheckResult.UpdateAvailable -> onShowUpdateDialog()
+                                AppUpdateChecker.CheckResult.UpToDate -> Toast.makeText(
+                                    context,
+                                    context.getString(R.string.up_to_date),
+                                    Toast.LENGTH_SHORT,
+                                ).show()
+                                is AppUpdateChecker.CheckResult.Failed -> Toast.makeText(
+                                    context,
+                                    context.getString(R.string.update_check_failed, result.reason),
+                                    Toast.LENGTH_LONG,
+                                ).show()
+                            }
+                        }
+                    },
                 )
             }
         }

@@ -1684,4 +1684,9 @@
     <string name="connect_addon_already">%1$s đã có ở đây</string>
     <string name="connect_addon_failed">Không thể thêm %1$s</string>
     <string name="connect_footer">Hoạt động trên cùng mạng Wi-Fi hoặc Ethernet, qua điểm phát sóng của điện thoại này và chia sẻ kết nối qua USB. Máy tính đã ghép đôi sẽ tự kết nối lại, kể cả sau khi khởi động lại hoặc đổi địa chỉ IP.</string>
+    <string name="building_station">Đang tạo đài phát…</string>
+    <string name="check_for_updates">Kiểm tra cập nhật</string>
+    <string name="checking_for_updates">Đang kiểm tra cập nhật…</string>
+    <string name="up_to_date">Bạn đang dùng phiên bản mới nhất</string>
+    <string name="update_check_failed">Không thể kiểm tra cập nhật: %1$s</string>
 </resources>

@@ -1745,4 +1745,9 @@
     <string name="connect_addon_already">%1$sはすでに追加されています</string>
     <string name="connect_addon_failed">%1$sを追加できませんでした</string>
     <string name="connect_footer">同じWi-FiまたはEthernetネットワーク、このスマートフォンのテザリング、USBテザリングで利用できます。ペア設定したPCは、再起動やIPアドレスの変更後も自動で再接続します。</string>
+    <string name="building_station">ステーションを作成中…</string>
+    <string name="check_for_updates">アップデートを確認</string>
+    <string name="checking_for_updates">アップデートを確認中…</string>
+    <string name="up_to_date">最新バージョンです</string>
+    <string name="update_check_failed">アップデートを確認できませんでした: %1$s</string>
 </resources>

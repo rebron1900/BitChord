@@ -1717,4 +1717,9 @@
     <string name="connect_addon_already">%1$s è già presente</string>
     <string name="connect_addon_failed">Impossibile aggiungere %1$s</string>
     <string name="connect_footer">Funziona sulla stessa rete Wi-Fi o Ethernet, sull’hotspot di questo telefono e tramite tethering USB. Un PC associato si riconnette da solo, anche dopo un riavvio o un cambio di indirizzo IP.</string>
+    <string name="building_station">Creazione stazione…</string>
+    <string name="check_for_updates">Verifica aggiornamenti</string>
+    <string name="checking_for_updates">Verifica degli aggiornamenti…</string>
+    <string name="up_to_date">L’app è già aggiornata</string>
+    <string name="update_check_failed">Impossibile verificare gli aggiornamenti: %1$s</string>
 </resources>
