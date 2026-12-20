@@ -1755,4 +1755,12 @@
     <string name="checking_for_updates">กำลังตรวจสอบการอัปเดต…</string>
     <string name="up_to_date">คุณใช้เวอร์ชันล่าสุดแล้ว</string>
     <string name="update_check_failed">ไม่สามารถตรวจสอบการอัปเดตได้: %1$s</string>
+    <string name="github_token">โทเค็น GitHub</string>
+    <string name="github_token_configured">ตั้งค่าแล้ว</string>
+    <string name="github_token_not_configured">ยังไม่ได้ตั้งค่า (ไม่บังคับ เพื่อหลีกเลี่ยงขีดจำกัด API)</string>
+    <string name="github_token_hint">ใช้สำหรับตรวจสอบการอัปเดตจาก GitHub เท่านั้น ที่เก็บสาธารณะไม่จำเป็นต้องมีสิทธิ์เพิ่มเติม เว้นว่างแล้วบันทึกเพื่อล้างค่า</string>
+    <string name="github_token_saved">บันทึกโทเค็น GitHub แล้ว</string>
+    <string name="github_token_cleared">ล้างโทเค็น GitHub แล้ว</string>
+    <string name="github_token_show">แสดงโทเค็น</string>
+    <string name="github_token_hide">ซ่อนโทเค็น</string>
 </resources>

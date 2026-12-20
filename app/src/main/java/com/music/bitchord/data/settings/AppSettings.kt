@@ -937,6 +937,13 @@ object AppSettings {
     val resonanceThresholdPercent = MutableStateFlow(DEFAULT_RESONANCE_THRESHOLD_PERCENT)
     val spotifySpdcToken = MutableStateFlow("")
 
+    /**
+     * Optional GitHub personal access token for update checks against
+     * `api.github.com`. Stored encrypted in [AuthStore] and excluded from
+     * settings exports and backups (see [SECRETS]).
+     */
+    val githubToken = MutableStateFlow("")
+
     // ── Discord Rich Presence ───────────────────────────────────────────
 
     /**
@@ -1387,6 +1394,7 @@ object AppSettings {
             prefs.getInt(KEY_RESONANCE_THRESHOLD_PERCENT, DEFAULT_RESONANCE_THRESHOLD_PERCENT)
                 .coerceIn(MIN_RESONANCE_THRESHOLD_PERCENT, MAX_RESONANCE_THRESHOLD_PERCENT)
         spotifySpdcToken.value = secret(KEY_SPOTIFY_SPDC_TOKEN)
+        githubToken.value = secret(KEY_GITHUB_TOKEN)
         replayGenres.value = prefs.getBoolean(KEY_REPLAY_GENRES, true)
         filterNonMusicAudio.value = prefs.getBoolean(KEY_FILTER_NON_MUSIC_AUDIO, true)
         localMusicSort.value = readLocalMusicSort(KEY_LOCAL_MUSIC_SORT)
@@ -2203,6 +2211,12 @@ object AppSettings {
         SpotifyToken.invalidate()
     }
 
+    fun setGithubToken(value: String) {
+        val cleaned = value.trim()
+        githubToken.value = cleaned
+        putSecret(KEY_GITHUB_TOKEN, cleaned)
+    }
+
     fun setLastfmScrobbleEnabled(value: Boolean) {
         lastfmScrobbleEnabled.value = value
         if (!value) lastfmNowPlaying.value = false
@@ -2678,6 +2692,7 @@ object AppSettings {
         KEY_LISTENBRAINZ_TOKEN,
         KEY_RESONANCE_API_KEY,
         KEY_SPOTIFY_SPDC_TOKEN,
+        KEY_GITHUB_TOKEN,
         KEY_PROXY_PASSWORD,
     )
 
@@ -2877,6 +2892,7 @@ object AppSettings {
     private const val KEY_RESONANCE_PRIMARY_ARTIST_ONLY = "resonance_primary_artist_only"
     private const val KEY_RESONANCE_THRESHOLD_PERCENT = "resonance_threshold_percent"
     private const val KEY_SPOTIFY_SPDC_TOKEN = "spotify_spdc_token"
+    private const val KEY_GITHUB_TOKEN = "github_token"
 
     private const val KEY_DISCORD_USERNAME = "discord_username"
     private const val KEY_DISCORD_NAME = "discord_name"

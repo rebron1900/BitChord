@@ -62,6 +62,7 @@ import androidx.compose.material.icons.rounded.Groups
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.Translate
+import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material.icons.rounded.LibraryMusic
 import androidx.compose.material.icons.rounded.LocalOffer
@@ -90,6 +91,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
@@ -143,6 +145,8 @@ import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.withLink
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -388,6 +392,8 @@ fun SettingsScreen(
     val updateScope = rememberCoroutineScope()
     val updateAvailable by AppUpdateChecker.available.collectAsStateWithLifecycle()
     val checkingUpdates by AppUpdateChecker.checking.collectAsStateWithLifecycle()
+    val githubToken by AppSettings.githubToken.collectAsStateWithLifecycle()
+    var showGithubTokenDialog by remember { mutableStateOf(false) }
 
     val batterySettingsLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.StartActivityForResult(),
@@ -2216,6 +2222,22 @@ fun SettingsScreen(
                     },
                 )
             }
+            val githubTokenTitle = stringResource(R.string.github_token)
+            val githubTokenConfigured = githubToken.isNotBlank()
+            row(githubTokenTitle, "github", "token", "pat", "api", "rate", "limit", "update", "更新", "限流", "令牌") {
+                SettingsRow(
+                    icon = SfIcons.Key,
+                    title = githubTokenTitle,
+                    subtitle = stringResource(
+                        if (githubTokenConfigured) {
+                            R.string.github_token_configured
+                        } else {
+                            R.string.github_token_not_configured
+                        },
+                    ),
+                    onClick = { showGithubTokenDialog = true },
+                )
+            }
         }
 
         // Read after every group above has had its turn at the query, which is
@@ -2422,6 +2444,94 @@ fun SettingsScreen(
             dismissButton = {
                 TextButton(onClick = { showListenBrainzTokenDialog = false }) {
                     Text(stringResource(R.string.cancel))
+                }
+            },
+        )
+    }
+
+    if (showGithubTokenDialog) {
+        var tokenInput by remember { mutableStateOf("") }
+        var tokenVisible by remember { mutableStateOf(false) }
+        val hasSavedToken = githubToken.isNotBlank()
+        AlertDialog(
+            onDismissRequest = { showGithubTokenDialog = false },
+            title = { Text(stringResource(R.string.github_token)) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text(
+                        text = stringResource(R.string.github_token_hint),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    OutlinedTextField(
+                        value = tokenInput,
+                        onValueChange = { tokenInput = it },
+                        placeholder = { Text("ghp_... / github_pat_...") },
+                        singleLine = true,
+                        visualTransformation = if (tokenVisible) {
+                            VisualTransformation.None
+                        } else {
+                            PasswordVisualTransformation()
+                        },
+                        trailingIcon = {
+                            IconButton(onClick = { tokenVisible = !tokenVisible }) {
+                                Icon(
+                                    imageVector = if (tokenVisible) {
+                                        Icons.Rounded.VisibilityOff
+                                    } else {
+                                        Icons.Rounded.Visibility
+                                    },
+                                    contentDescription = stringResource(
+                                        if (tokenVisible) {
+                                            R.string.github_token_hide
+                                        } else {
+                                            R.string.github_token_show
+                                        },
+                                    ),
+                                )
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val cleaned = tokenInput.trim()
+                    AppSettings.setGithubToken(cleaned)
+                    showGithubTokenDialog = false
+                    Toast.makeText(
+                        context,
+                        context.getString(
+                            if (cleaned.isEmpty()) R.string.github_token_cleared else R.string.github_token_saved,
+                        ),
+                        Toast.LENGTH_SHORT,
+                    ).show()
+                }) {
+                    Text(stringResource(R.string.save))
+                }
+            },
+            dismissButton = {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (hasSavedToken) {
+                        TextButton(onClick = {
+                            AppSettings.setGithubToken("")
+                            showGithubTokenDialog = false
+                            Toast.makeText(
+                                context,
+                                context.getString(R.string.github_token_cleared),
+                                Toast.LENGTH_SHORT,
+                            ).show()
+                        }) {
+                            Text(
+                                stringResource(R.string.clear),
+                                color = MaterialTheme.colorScheme.error,
+                            )
+                        }
+                    }
+                    TextButton(onClick = { showGithubTokenDialog = false }) {
+                        Text(stringResource(R.string.cancel))
+                    }
                 }
             },
         )

@@ -1546,4 +1546,12 @@
     <string name="checking_for_updates">در حال بررسی به‌روزرسانی‌ها…</string>
     <string name="up_to_date">برنامه به‌روز است</string>
     <string name="update_check_failed">بررسی به‌روزرسانی ناموفق بود: %1$s</string>
+    <string name="github_token">توکن GitHub</string>
+    <string name="github_token_configured">پیکربندی شده</string>
+    <string name="github_token_not_configured">پیکربندی نشده (اختیاری، جلوگیری از محدودیت API)</string>
+    <string name="github_token_hint">فقط برای بررسی به‌روزرسانی‌های GitHub استفاده می‌شود. مخازن عمومی نیاز به مجوز اضافه ندارند. برای پاک کردن، خالی بگذارید و ذخیره کنید.</string>
+    <string name="github_token_saved">توکن GitHub ذخیره شد</string>
+    <string name="github_token_cleared">توکن GitHub پاک شد</string>
+    <string name="github_token_show">نمایش توکن</string>
+    <string name="github_token_hide">پنهان کردن توکن</string>
 </resources>

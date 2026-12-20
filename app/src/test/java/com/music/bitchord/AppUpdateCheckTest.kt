@@ -326,4 +326,219 @@ class AppUpdateCheckTest {
         )
         assertFalse(AppUpdateChecker.shouldRunAutoCheck(nowMs = 1_000L + AppUpdateChecker.AUTO_RECHECK_SUCCESS_MS * 2))
     }
+
+    @Test
+    fun configuredTokenSendsBearerHeaderOnApiRequestOnly() {
+        val token = "ghp_testToken123"
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """
+                {
+                  "tag_name": "v1.11.4-fork",
+                  "html_url": "https://github.com/rebron1900/BitChord/releases/tag/v1.11.4-fork",
+                  "assets": []
+                }
+                """.trimIndent(),
+            ),
+        )
+
+        val result = AppUpdateChecker.checkForUpdate(
+            isTv = false,
+            apiUrl = apiUrl(),
+            latestPageUrl = pageUrl(),
+            currentVersion = "1.11.3",
+            supportedAbis = listOf("arm64-v8a"),
+            prefix = "BitChord-",
+            baseClient = client,
+            githubToken = "  $token  ",
+            manual = true,
+        )
+
+        assertTrue(result is CheckResult.UpdateAvailable)
+        val request = server.takeRequest()
+        assertEquals("Bearer $token", request.getHeader("Authorization"))
+    }
+
+    @Test
+    fun blankTokenDoesNotSendAuthorizationHeader() {
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """
+                {
+                  "tag_name": "v1.11.3-fork",
+                  "html_url": "https://github.com/rebron1900/BitChord/releases/tag/v1.11.3-fork",
+                  "assets": []
+                }
+                """.trimIndent(),
+            ),
+        )
+
+        val result = AppUpdateChecker.checkForUpdate(
+            isTv = false,
+            apiUrl = apiUrl(),
+            latestPageUrl = pageUrl(),
+            currentVersion = "1.11.3",
+            supportedAbis = listOf("arm64-v8a"),
+            prefix = "BitChord-",
+            baseClient = client,
+            githubToken = "   ",
+            manual = true,
+        )
+
+        assertEquals(CheckResult.UpToDate, result)
+        val request = server.takeRequest()
+        assertNull(request.getHeader("Authorization"))
+    }
+
+    @Test
+    fun webFallbackDoesNotCarryAuthorizationHeader() {
+        val token = "ghp_secretMustNotLeak"
+        val authHeaders = mutableMapOf<String?, String?>()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                authHeaders[request.path] = request.getHeader("Authorization")
+                return when (request.path) {
+                    "/api/releases/latest" -> MockResponse().setResponseCode(403)
+                    "/rebron1900/BitChord/releases/latest" -> MockResponse()
+                        .setResponseCode(302)
+                        .setHeader("Location", "/rebron1900/BitChord/releases/tag/v1.11.4-fork")
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+
+        val result = AppUpdateChecker.checkForUpdate(
+            isTv = false,
+            apiUrl = apiUrl(),
+            latestPageUrl = pageUrl(),
+            currentVersion = "1.11.3",
+            supportedAbis = listOf("arm64-v8a"),
+            prefix = "BitChord-",
+            baseClient = client,
+            githubToken = token,
+            manual = false,
+        )
+
+        assertTrue(result is CheckResult.UpdateAvailable)
+        assertEquals("Bearer $token", authHeaders["/api/releases/latest"])
+        assertTrue(authHeaders.containsKey("/rebron1900/BitChord/releases/latest"))
+        assertNull(authHeaders["/rebron1900/BitChord/releases/latest"])
+    }
+
+    @Test
+    fun tokenUnauthorizedFailsExplicitlyOnManualCheck() {
+        val token = "ghp_expiredToken"
+        val pageHits = AtomicInteger(0)
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                "/api/releases/latest" -> MockResponse().setResponseCode(401)
+                "/rebron1900/BitChord/releases/latest" -> {
+                    pageHits.incrementAndGet()
+                    MockResponse().setResponseCode(302)
+                        .setHeader("Location", "/rebron1900/BitChord/releases/tag/v1.11.4-fork")
+                }
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+
+        val result = AppUpdateChecker.checkForUpdate(
+            isTv = false,
+            apiUrl = apiUrl(),
+            latestPageUrl = pageUrl(),
+            currentVersion = "1.11.3",
+            supportedAbis = listOf("arm64-v8a"),
+            prefix = "BitChord-",
+            baseClient = client,
+            githubToken = token,
+            manual = true,
+        )
+
+        val failed = result as CheckResult.Failed
+        assertTrue(failed.reason.contains("401"))
+        assertFalse(failed.reason.contains(token))
+        assertEquals(0, pageHits.get())
+    }
+
+    @Test
+    fun tokenUnauthorizedFallsBackSilentlyOnAutoCheck() {
+        val token = "ghp_expiredToken"
+        val authHeaders = mutableMapOf<String?, String?>()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                authHeaders[request.path] = request.getHeader("Authorization")
+                return when (request.path) {
+                    "/api/releases/latest" -> MockResponse().setResponseCode(401)
+                    "/rebron1900/BitChord/releases/latest" -> MockResponse()
+                        .setResponseCode(302)
+                        .setHeader("Location", "/rebron1900/BitChord/releases/tag/v1.11.4-fork")
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+
+        val result = AppUpdateChecker.checkForUpdate(
+            isTv = false,
+            apiUrl = apiUrl(),
+            latestPageUrl = pageUrl(),
+            currentVersion = "1.11.3",
+            supportedAbis = listOf("arm64-v8a"),
+            prefix = "BitChord-",
+            baseClient = client,
+            githubToken = token,
+            manual = false,
+        )
+
+        val update = (result as CheckResult.UpdateAvailable).info
+        assertEquals("1.11.4-fork", update.version)
+        assertNull(update.apkUrl)
+        assertEquals("Bearer $token", authHeaders["/api/releases/latest"])
+        assertNull(authHeaders["/rebron1900/BitChord/releases/latest"])
+    }
+
+    @Test
+    fun invalidTokenCharactersFailManualAndFallbackAutoWithoutLeakingToken() {
+        val badToken = "ghp_bad\ntoken"
+        val pageHits = AtomicInteger(0)
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                return when (request.path) {
+                    "/rebron1900/BitChord/releases/latest" -> {
+                        pageHits.incrementAndGet()
+                        MockResponse().setResponseCode(302)
+                            .setHeader("Location", "/rebron1900/BitChord/releases/tag/v1.11.4-fork")
+                    }
+                    else -> MockResponse().setResponseCode(500)
+                }
+            }
+        }
+
+        val manualResult = AppUpdateChecker.checkForUpdate(
+            isTv = false,
+            apiUrl = apiUrl(),
+            latestPageUrl = pageUrl(),
+            currentVersion = "1.11.3",
+            supportedAbis = listOf("arm64-v8a"),
+            prefix = "BitChord-",
+            baseClient = client,
+            githubToken = badToken,
+            manual = true,
+        )
+        val failed = manualResult as CheckResult.Failed
+        assertFalse(failed.reason.contains("ghp_bad"))
+        assertEquals(0, pageHits.get())
+
+        val autoResult = AppUpdateChecker.checkForUpdate(
+            isTv = false,
+            apiUrl = apiUrl(),
+            latestPageUrl = pageUrl(),
+            currentVersion = "1.11.3",
+            supportedAbis = listOf("arm64-v8a"),
+            prefix = "BitChord-",
+            baseClient = client,
+            githubToken = badToken,
+            manual = false,
+        )
+        assertTrue(autoResult is CheckResult.UpdateAvailable)
+        assertEquals(1, pageHits.get())
+    }
 }

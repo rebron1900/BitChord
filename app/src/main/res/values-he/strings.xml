@@ -1788,4 +1788,12 @@
     <string name="checking_for_updates">בודק עדכונים…</string>
     <string name="up_to_date">האפליקציה מעודכנת</string>
     <string name="update_check_failed">בדיקת העדכונים נכשלה: %1$s</string>
+    <string name="github_token">אסימון GitHub</string>
+    <string name="github_token_configured">מוגדר</string>
+    <string name="github_token_not_configured">לא מוגדר (אופציונלי, מונע מגבלות API)</string>
+    <string name="github_token_hint">משמש רק לבדיקת עדכונים ב-GitHub. מאגרים ציבוריים אינם דורשים הרשאות נוספות. השאר ריק ושמור כדי לנקות.</string>
+    <string name="github_token_saved">אסימון GitHub נשמר</string>
+    <string name="github_token_cleared">אסימון GitHub נמחק</string>
+    <string name="github_token_show">הצג אסימון</string>
+    <string name="github_token_hide">הסתר אסימון</string>
 </resources>

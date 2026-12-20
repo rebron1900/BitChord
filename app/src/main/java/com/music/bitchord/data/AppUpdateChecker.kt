@@ -7,6 +7,7 @@ import android.os.Build
 import android.provider.Settings
 import androidx.core.content.FileProvider
 import com.music.bitchord.BuildConfig
+import com.music.bitchord.data.settings.AppSettings
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -182,6 +183,8 @@ object AppUpdateChecker {
                 supportedAbis = abis,
                 prefix = prefix,
                 baseClient = Http.client,
+                githubToken = AppSettings.githubToken.value,
+                manual = manual,
             )
         }
         try {
@@ -225,12 +228,21 @@ object AppUpdateChecker {
         }
     }
 
+    private sealed interface ApiResult {
+        data class Done(val result: CheckResult) : ApiResult
+        data class Failed(val reason: String, val tokenRejected: Boolean = false) : ApiResult
+    }
+
     /**
      * Checks GitHub Releases API first (to obtain release notes and exact APK
-     * metadata). On the phone build, if the API fails (403/429 rate limit,
+     * metadata). When [githubToken] is non-blank, it is sent as a Bearer token
+     * exclusively on the API request — never on the HTML redirect fallback or
+     * APK downloads. On the phone build, if the API fails (403/429 rate limit,
      * non-2xx, timeout, or invalid payload), falls back to the HTML
      * `releases/latest` redirect so update discovery does not consume the
-     * anonymous API quota.
+     * anonymous API quota. A 401 with a configured token fails explicitly on
+     * manual checks, while automatic checks still fall back quietly so an
+     * expired token never stalls update discovery.
      */
     internal fun checkForUpdate(
         isTv: Boolean,
@@ -240,20 +252,28 @@ object AppUpdateChecker {
         supportedAbis: List<String>,
         prefix: String,
         baseClient: OkHttpClient,
+        githubToken: String? = null,
+        manual: Boolean = false,
     ): CheckResult {
+        val token = githubToken?.trim()?.takeIf { it.isNotEmpty() }
         val apiClient = baseClient.newBuilder()
             .connectTimeout(8, TimeUnit.SECONDS)
             .readTimeout(10, TimeUnit.SECONDS)
             .callTimeout(15, TimeUnit.SECONDS)
             .build()
-        val apiResult = fetchFromApi(apiClient, isTv, apiUrl, currentVersion, supportedAbis, prefix)
-        if (apiResult !is CheckResult.Failed || isTv) return apiResult
-
-        val redirectClient = apiClient.newBuilder()
-            .followRedirects(false)
-            .followSslRedirects(false)
-            .build()
-        return fetchLatestFromWebRedirect(redirectClient, latestPageUrl, currentVersion, apiResult.reason)
+        val apiResult = fetchFromApi(apiClient, isTv, apiUrl, currentVersion, supportedAbis, prefix, token)
+        return when (apiResult) {
+            is ApiResult.Done -> apiResult.result
+            is ApiResult.Failed -> {
+                if (isTv) return CheckResult.Failed(apiResult.reason)
+                if (manual && apiResult.tokenRejected) return CheckResult.Failed(apiResult.reason)
+                val redirectClient = apiClient.newBuilder()
+                    .followRedirects(false)
+                    .followSslRedirects(false)
+                    .build()
+                fetchLatestFromWebRedirect(redirectClient, latestPageUrl, currentVersion, apiResult.reason)
+            }
+        }
     }
 
     private fun fetchFromApi(
@@ -263,61 +283,77 @@ object AppUpdateChecker {
         currentVersion: String,
         supportedAbis: List<String>,
         prefix: String,
-    ): CheckResult {
+        githubToken: String? = null,
+    ): ApiResult {
+        if (!githubToken.isNullOrEmpty() && githubToken.any { it.code <= 0x20 || it.code >= 0x7f }) {
+            return ApiResult.Failed("GitHub token contains invalid characters", tokenRejected = true)
+        }
         val request = Request.Builder()
             .url(apiUrl)
             .header("Accept", "application/vnd.github+json")
+            .apply {
+                if (!githubToken.isNullOrEmpty()) {
+                    header("Authorization", "Bearer $githubToken")
+                }
+            }
             .build()
         val body = try {
             client.newCall(request).execute().use { response ->
                 when {
+                    response.code == 401 && !githubToken.isNullOrEmpty() ->
+                        return ApiResult.Failed(
+                            "GitHub token invalid or expired (HTTP 401)",
+                            tokenRejected = true,
+                        )
                     response.code == 403 || response.code == 429 ->
-                        return CheckResult.Failed("GitHub API rate limited (HTTP ${response.code})")
+                        return ApiResult.Failed("GitHub API rate limited (HTTP ${response.code})")
                     !response.isSuccessful ->
-                        return CheckResult.Failed("GitHub API HTTP ${response.code}")
+                        return ApiResult.Failed("GitHub API HTTP ${response.code}")
                     else -> response.body?.string()
                 }
             }
         } catch (e: CancellationException) {
             throw e
         } catch (_: SocketTimeoutException) {
-            return CheckResult.Failed("Connection timed out")
+            return ApiResult.Failed("Connection timed out")
         } catch (e: IOException) {
-            return CheckResult.Failed(e.message?.takeIf { it.isNotBlank() } ?: "Network error")
+            return ApiResult.Failed(e.message?.takeIf { it.isNotBlank() } ?: "Network error")
         }
-        if (body.isNullOrBlank()) return CheckResult.Failed("Empty release response")
+        if (body.isNullOrBlank()) return ApiResult.Failed("Empty release response")
 
         val parsed = runCatching { json.parseToJsonElement(body) }.getOrElse {
-            return CheckResult.Failed("Invalid release response")
+            return ApiResult.Failed("Invalid release response")
         }
         val candidate = if (isTv) {
-            val array = parsed as? JsonArray ?: return CheckResult.Failed("Invalid release list")
-            findTvUpdate(array, supportedAbis, prefix) ?: return CheckResult.UpToDate
+            val array = parsed as? JsonArray ?: return ApiResult.Failed("Invalid release list")
+            findTvUpdate(array, supportedAbis, prefix) ?: return ApiResult.Done(CheckResult.UpToDate)
         } else {
-            val release = parsed as? JsonObject ?: return CheckResult.Failed("Invalid release payload")
+            val release = parsed as? JsonObject ?: return ApiResult.Failed("Invalid release payload")
             val tag = release["tag_name"]?.jsonPrimitive?.contentOrNull
                 ?.takeIf { it.isNotBlank() }
-                ?: return CheckResult.Failed("Missing release tag")
+                ?: return ApiResult.Failed("Missing release tag")
             Candidate(release, tag.removePrefix("v"), selectUpdateApk(release, supportedAbis, prefix))
         }
         val release = candidate.release
         val url = release["html_url"]?.jsonPrimitive?.contentOrNull
             ?.takeIf { it.isNotBlank() }
-            ?: return CheckResult.Failed("Missing release URL")
+            ?: return ApiResult.Failed("Missing release URL")
         val asset = candidate.asset
         return if (isNewer(candidate.version, currentVersion)) {
-            CheckResult.UpdateAvailable(
-                UpdateInfo(
-                    version = candidate.version,
-                    releaseUrl = url,
-                    apkUrl = asset?.url,
-                    apkSha256 = asset?.sha256,
-                    apkSize = asset?.size,
-                    notes = release["body"]?.jsonPrimitive?.contentOrNull,
+            ApiResult.Done(
+                CheckResult.UpdateAvailable(
+                    UpdateInfo(
+                        version = candidate.version,
+                        releaseUrl = url,
+                        apkUrl = asset?.url,
+                        apkSha256 = asset?.sha256,
+                        apkSize = asset?.size,
+                        notes = release["body"]?.jsonPrimitive?.contentOrNull,
+                    ),
                 ),
             )
         } else {
-            CheckResult.UpToDate
+            ApiResult.Done(CheckResult.UpToDate)
         }
     }
 

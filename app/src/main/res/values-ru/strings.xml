@@ -1822,4 +1822,12 @@
     <string name="checking_for_updates">Проверка обновлений…</string>
     <string name="up_to_date">У вас последняя версия</string>
     <string name="update_check_failed">Не удалось проверить обновления: %1$s</string>
+    <string name="github_token">Токен GitHub</string>
+    <string name="github_token_configured">Настроен</string>
+    <string name="github_token_not_configured">Не настроен (необязательно, помогает избежать лимитов API)</string>
+    <string name="github_token_hint">Используется только для проверки обновлений на GitHub. Для публичных репозиториев дополнительные права не нужны. Оставьте поле пустым и сохраните, чтобы удалить токен.</string>
+    <string name="github_token_saved">Токен GitHub сохранён</string>
+    <string name="github_token_cleared">Токен GitHub удалён</string>
+    <string name="github_token_show">Показать токен</string>
+    <string name="github_token_hide">Скрыть токен</string>
 </resources>

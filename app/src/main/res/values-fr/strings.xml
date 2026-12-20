@@ -1784,4 +1784,12 @@
     <string name="checking_for_updates">Recherche des mises à jour…</string>
     <string name="up_to_date">Vous êtes à jour</string>
     <string name="update_check_failed">Impossible de vérifier les mises à jour : %1$s</string>
+    <string name="github_token">Jeton GitHub</string>
+    <string name="github_token_configured">Configuré</string>
+    <string name="github_token_not_configured">Non configuré (facultatif, évite les limites d\'API)</string>
+    <string name="github_token_hint">Utilisé uniquement pour vérifier les mises à jour GitHub. Les dépôts publics ne nécessitent aucune permission supplémentaire. Laissez vide et enregistrez pour effacer.</string>
+    <string name="github_token_saved">Jeton GitHub enregistré</string>
+    <string name="github_token_cleared">Jeton GitHub effacé</string>
+    <string name="github_token_show">Afficher le jeton</string>
+    <string name="github_token_hide">Masquer le jeton</string>
 </resources>

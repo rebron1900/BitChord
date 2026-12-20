@@ -1778,4 +1778,12 @@
     <string name="checking_for_updates">Suche nach Updates…</string>
     <string name="up_to_date">Du bist auf dem neuesten Stand</string>
     <string name="update_check_failed">Suche nach Updates fehlgeschlagen: %1$s</string>
+    <string name="github_token">GitHub-Token</string>
+    <string name="github_token_configured">Konfiguriert</string>
+    <string name="github_token_not_configured">Nicht konfiguriert (optional, vermeidet API-Limits)</string>
+    <string name="github_token_hint">Wird nur für GitHub-Update-Prüfungen verwendet. Öffentliche Repositories benötigen keine zusätzlichen Berechtigungen. Leer lassen und speichern zum Löschen.</string>
+    <string name="github_token_saved">GitHub-Token gespeichert</string>
+    <string name="github_token_cleared">GitHub-Token gelöscht</string>
+    <string name="github_token_show">Token anzeigen</string>
+    <string name="github_token_hide">Token ausblenden</string>
 </resources>

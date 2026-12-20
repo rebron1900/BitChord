@@ -1659,4 +1659,12 @@
     <string name="checking_for_updates">Checking for updates…</string>
     <string name="up_to_date">You’re up to date</string>
     <string name="update_check_failed">Couldn’t check for updates: %1$s</string>
+    <string name="github_token">GitHub Token</string>
+    <string name="github_token_configured">Configured</string>
+    <string name="github_token_not_configured">Not configured (optional, avoids API rate limits)</string>
+    <string name="github_token_hint">Used only for GitHub update checks. Public repositories need no extra scopes. Leave empty and save to clear.</string>
+    <string name="github_token_saved">GitHub token saved</string>
+    <string name="github_token_cleared">GitHub token cleared</string>
+    <string name="github_token_show">Show token</string>
+    <string name="github_token_hide">Hide token</string>
 </resources>

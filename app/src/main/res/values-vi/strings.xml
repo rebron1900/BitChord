@@ -1689,4 +1689,12 @@
     <string name="checking_for_updates">Đang kiểm tra cập nhật…</string>
     <string name="up_to_date">Bạn đang dùng phiên bản mới nhất</string>
     <string name="update_check_failed">Không thể kiểm tra cập nhật: %1$s</string>
+    <string name="github_token">Token GitHub</string>
+    <string name="github_token_configured">Đã cấu hình</string>
+    <string name="github_token_not_configured">Chưa cấu hình (tùy chọn, tránh giới hạn API)</string>
+    <string name="github_token_hint">Chỉ dùng để kiểm tra bản cập nhật trên GitHub. Kho lưu trữ công khai không cần thêm quyền. Để trống và lưu để xóa.</string>
+    <string name="github_token_saved">Đã lưu token GitHub</string>
+    <string name="github_token_cleared">Đã xóa token GitHub</string>
+    <string name="github_token_show">Hiện token</string>
+    <string name="github_token_hide">Ẩn token</string>
 </resources>

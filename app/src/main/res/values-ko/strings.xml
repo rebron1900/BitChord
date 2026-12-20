@@ -1625,4 +1625,12 @@
     <string name="checking_for_updates">업데이트 확인 중…</string>
     <string name="up_to_date">최신 버전입니다</string>
     <string name="update_check_failed">업데이트를 확인하지 못했습니다: %1$s</string>
+    <string name="github_token">GitHub 토큰</string>
+    <string name="github_token_configured">설정됨</string>
+    <string name="github_token_not_configured">설정되지 않음 (선택 사항, API 제한 방지)</string>
+    <string name="github_token_hint">GitHub 업데이트 확인에만 사용됩니다. 공개 저장소에는 추가 권한이 필요하지 않습니다. 비워 두고 저장하면 삭제됩니다.</string>
+    <string name="github_token_saved">GitHub 토큰이 저장되었습니다</string>
+    <string name="github_token_cleared">GitHub 토큰이 삭제되었습니다</string>
+    <string name="github_token_show">토큰 표시</string>
+    <string name="github_token_hide">토큰 숨기기</string>
 </resources>

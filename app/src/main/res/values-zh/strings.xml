@@ -1749,4 +1749,12 @@
     <string name="checking_for_updates">正在检查更新…</string>
     <string name="up_to_date">当前已是最新版本</string>
     <string name="update_check_failed">检查更新失败：%1$s</string>
+    <string name="github_token">GitHub Token</string>
+    <string name="github_token_configured">已配置</string>
+    <string name="github_token_not_configured">未配置（可选，避免 API 限流）</string>
+    <string name="github_token_hint">仅用于提高 GitHub 更新检查额度，公开仓库无需勾选额外权限；留空保存即清除。</string>
+    <string name="github_token_saved">已保存 GitHub Token</string>
+    <string name="github_token_cleared">已清除 GitHub Token</string>
+    <string name="github_token_show">显示 Token</string>
+    <string name="github_token_hide">隐藏 Token</string>
 </resources>

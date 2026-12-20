@@ -1643,4 +1643,12 @@
     <string name="checking_for_updates">Söker efter uppdateringar…</string>
     <string name="up_to_date">Du har den senaste versionen</string>
     <string name="update_check_failed">Det gick inte att söka efter uppdateringar: %1$s</string>
+    <string name="github_token">GitHub-token</string>
+    <string name="github_token_configured">Konfigurerad</string>
+    <string name="github_token_not_configured">Inte konfigurerad (valfritt, undviker API-gränser)</string>
+    <string name="github_token_hint">Används endast för att söka efter uppdateringar på GitHub. Publika arkiv kräver inga extra behörigheter. Lämna tomt och spara för att rensa.</string>
+    <string name="github_token_saved">GitHub-token sparad</string>
+    <string name="github_token_cleared">GitHub-token rensad</string>
+    <string name="github_token_show">Visa token</string>
+    <string name="github_token_hide">Dölj token</string>
 </resources>

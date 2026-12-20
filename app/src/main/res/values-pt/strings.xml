@@ -1788,4 +1788,12 @@
     <string name="checking_for_updates">Verificando atualizações…</string>
     <string name="up_to_date">Você está na versão mais recente</string>
     <string name="update_check_failed">Não foi possível verificar atualizações: %1$s</string>
+    <string name="github_token">Token do GitHub</string>
+    <string name="github_token_configured">Configurado</string>
+    <string name="github_token_not_configured">Não configurado (opcional, evita limites da API)</string>
+    <string name="github_token_hint">Usado apenas para verificar atualizações no GitHub. Repositórios públicos não exigem permissões extras. Deixe em branco e salve para limpar.</string>
+    <string name="github_token_saved">Token do GitHub salvo</string>
+    <string name="github_token_cleared">Token do GitHub removido</string>
+    <string name="github_token_show">Mostrar token</string>
+    <string name="github_token_hide">Ocultar token</string>
 </resources>
