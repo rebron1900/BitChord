@@ -1738,7 +1738,8 @@
     <string name="github_token">GitHub Jetonu</string>
     <string name="github_token_configured">Yapılandırıldı</string>
     <string name="github_token_not_configured">Yapılandırılmadı (isteğe bağlı, API sınırlarını önler)</string>
-    <string name="github_token_hint">Yalnızca GitHub güncelleme denetimleri için kullanılır. Herkese açık depolar için ek izin gerekmez. Temizlemek için boş bırakıp kaydedin.</string>
+    <string name="github_token_hint">Yalnızca GitHub güncelleme denetimleri için kullanılır. Herkese açık depolar için ek izin gerekmez.</string>
+    <string name="github_token_invalid">Belirteç geçersiz karakterler içeriyor (boşluk, satır sonu veya ASCII dışı).</string>
     <string name="github_token_saved">GitHub jetonu kaydedildi</string>
     <string name="github_token_cleared">GitHub jetonu temizlendi</string>
     <string name="github_token_show">Jetonu göster</string>

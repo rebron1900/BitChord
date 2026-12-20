@@ -182,7 +182,7 @@ object AppUpdateChecker {
                 currentVersion = BuildConfig.VERSION_NAME,
                 supportedAbis = abis,
                 prefix = prefix,
-                baseClient = Http.client,
+                baseClient = Http.transportClient,
                 githubToken = AppSettings.githubToken.value,
                 manual = manual,
             )
@@ -233,6 +233,9 @@ object AppUpdateChecker {
         data class Failed(val reason: String, val tokenRejected: Boolean = false) : ApiResult
     }
 
+    internal fun isValidGithubToken(token: String): Boolean =
+        token.isNotEmpty() && token.none { it.code <= 0x20 || it.code >= 0x7f }
+
     /**
      * Checks GitHub Releases API first (to obtain release notes and exact APK
      * metadata). When [githubToken] is non-blank, it is sent as a Bearer token
@@ -260,6 +263,8 @@ object AppUpdateChecker {
             .connectTimeout(8, TimeUnit.SECONDS)
             .readTimeout(10, TimeUnit.SECONDS)
             .callTimeout(15, TimeUnit.SECONDS)
+            .followRedirects(false)
+            .followSslRedirects(false)
             .build()
         val apiResult = fetchFromApi(apiClient, isTv, apiUrl, currentVersion, supportedAbis, prefix, token)
         return when (apiResult) {
@@ -267,11 +272,7 @@ object AppUpdateChecker {
             is ApiResult.Failed -> {
                 if (isTv) return CheckResult.Failed(apiResult.reason)
                 if (manual && apiResult.tokenRejected) return CheckResult.Failed(apiResult.reason)
-                val redirectClient = apiClient.newBuilder()
-                    .followRedirects(false)
-                    .followSslRedirects(false)
-                    .build()
-                fetchLatestFromWebRedirect(redirectClient, latestPageUrl, currentVersion, apiResult.reason)
+                fetchLatestFromWebRedirect(apiClient, latestPageUrl, currentVersion, apiResult.reason)
             }
         }
     }
@@ -285,7 +286,7 @@ object AppUpdateChecker {
         prefix: String,
         githubToken: String? = null,
     ): ApiResult {
-        if (!githubToken.isNullOrEmpty() && githubToken.any { it.code <= 0x20 || it.code >= 0x7f }) {
+        if (!githubToken.isNullOrEmpty() && !isValidGithubToken(githubToken)) {
             return ApiResult.Failed("GitHub token contains invalid characters", tokenRejected = true)
         }
         val request = Request.Builder()
@@ -622,7 +623,7 @@ object AppUpdateChecker {
             .header("Accept-Encoding", "identity")
             .apply { if (have > 0) header("Range", "bytes=$have-") }
             .build()
-        val call = Http.client.newCall(request)
+        val call = Http.transportClient.newCall(request)
         activeCall = call
         try {
             if (downloadCancelled) return false

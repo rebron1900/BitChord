@@ -1781,7 +1781,8 @@
     <string name="github_token">GitHub-Token</string>
     <string name="github_token_configured">Konfiguriert</string>
     <string name="github_token_not_configured">Nicht konfiguriert (optional, vermeidet API-Limits)</string>
-    <string name="github_token_hint">Wird nur für GitHub-Update-Prüfungen verwendet. Öffentliche Repositories benötigen keine zusätzlichen Berechtigungen. Leer lassen und speichern zum Löschen.</string>
+    <string name="github_token_hint">Wird nur für GitHub-Update-Prüfungen verwendet. Öffentliche Repositories benötigen keine zusätzlichen Berechtigungen.</string>
+    <string name="github_token_invalid">Token enthält ungültige Zeichen (Leerzeichen, Zeilenumbrüche oder Nicht-ASCII).</string>
     <string name="github_token_saved">GitHub-Token gespeichert</string>
     <string name="github_token_cleared">GitHub-Token gelöscht</string>
     <string name="github_token_show">Token anzeigen</string>

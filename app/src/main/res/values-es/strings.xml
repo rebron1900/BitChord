@@ -1758,7 +1758,8 @@
     <string name="github_token">Token de GitHub</string>
     <string name="github_token_configured">Configurado</string>
     <string name="github_token_not_configured">No configurado (opcional, evita límites de la API)</string>
-    <string name="github_token_hint">Solo se usa para comprobar actualizaciones en GitHub. Los repositorios públicos no requieren permisos adicionales. Deja el campo vacío y guarda para borrarlo.</string>
+    <string name="github_token_hint">Solo se usa para comprobar actualizaciones en GitHub. Los repositorios públicos no requieren permisos adicionales.</string>
+    <string name="github_token_invalid">El token contiene caracteres no válidos (espacios, saltos de línea o no ASCII).</string>
     <string name="github_token_saved">Token de GitHub guardado</string>
     <string name="github_token_cleared">Token de GitHub borrado</string>
     <string name="github_token_show">Mostrar token</string>

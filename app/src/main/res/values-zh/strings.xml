@@ -1752,7 +1752,8 @@
     <string name="github_token">GitHub Token</string>
     <string name="github_token_configured">已配置</string>
     <string name="github_token_not_configured">未配置（可选，避免 API 限流）</string>
-    <string name="github_token_hint">仅用于提高 GitHub 更新检查额度，公开仓库无需勾选额外权限；留空保存即清除。</string>
+    <string name="github_token_hint">仅用于提高 GitHub 更新检查额度，公开仓库无需勾选额外权限。</string>
+    <string name="github_token_invalid">Token 包含非法字符（空格、换行或非 ASCII 字符）。</string>
     <string name="github_token_saved">已保存 GitHub Token</string>
     <string name="github_token_cleared">已清除 GitHub Token</string>
     <string name="github_token_show">显示 Token</string>

@@ -1752,7 +1752,8 @@
     <string name="github_token">GitHub Token</string>
     <string name="github_token_configured">已設定</string>
     <string name="github_token_not_configured">未設定（選填，可避免 API 限流）</string>
-    <string name="github_token_hint">僅用於提高 GitHub 更新檢查額度，公開儲存庫無需勾選額外權限；留空儲存即可清除。</string>
+    <string name="github_token_hint">僅用於提高 GitHub 更新檢查額度，公開儲存庫無需勾選額外權限。</string>
+    <string name="github_token_invalid">Token 包含無效字元（空白、換行或非 ASCII 字元）。</string>
     <string name="github_token_saved">已儲存 GitHub Token</string>
     <string name="github_token_cleared">已清除 GitHub Token</string>
     <string name="github_token_show">顯示 Token</string>

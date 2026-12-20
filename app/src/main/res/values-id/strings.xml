@@ -1752,7 +1752,8 @@
     <string name="github_token">Token GitHub</string>
     <string name="github_token_configured">Terkonfigurasi</string>
     <string name="github_token_not_configured">Belum dikonfigurasi (opsional, hindari batas API)</string>
-    <string name="github_token_hint">Hanya digunakan untuk memeriksa pembaruan GitHub. Repositori publik tidak memerlukan izin tambahan. Kosongkan dan simpan untuk menghapus.</string>
+    <string name="github_token_hint">Hanya digunakan untuk memeriksa pembaruan GitHub. Repositori publik tidak memerlukan izin tambahan.</string>
+    <string name="github_token_invalid">Token mengandung karakter tidak valid (spasi, baris baru, atau non-ASCII).</string>
     <string name="github_token_saved">Token GitHub disimpan</string>
     <string name="github_token_cleared">Token GitHub dihapus</string>
     <string name="github_token_show">Tampilkan token</string>

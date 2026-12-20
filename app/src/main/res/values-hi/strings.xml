@@ -1781,7 +1781,8 @@
     <string name="github_token">GitHub टोकन</string>
     <string name="github_token_configured">कॉन्फ़िगर किया गया</string>
     <string name="github_token_not_configured">कॉन्फ़िगर नहीं है (वैकल्पिक, API सीमा से बचाता है)</string>
-    <string name="github_token_hint">केवल GitHub अपडेट जाँच के लिए उपयोग किया जाता है। सार्वजनिक रिपॉज़िटरी के लिए किसी अतिरिक्त अनुमति की आवश्यकता नहीं है। हटाने के लिए खाली छोड़कर सहेजें।</string>
+    <string name="github_token_hint">केवल GitHub अपडेट जाँच के लिए उपयोग किया जाता है। सार्वजनिक रिपॉज़िटरी के लिए किसी अतिरिक्त अनुमति की आवश्यकता नहीं है।</string>
+    <string name="github_token_invalid">टोकन में अमान्य अक्षर हैं (स्पेस, लाइन ब्रेक या गैर-ASCII)।</string>
     <string name="github_token_saved">GitHub टोकन सहेजा गया</string>
     <string name="github_token_cleared">GitHub टोकन हटाया गया</string>
     <string name="github_token_show">टोकन दिखाएँ</string>

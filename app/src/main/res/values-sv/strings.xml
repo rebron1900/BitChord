@@ -1646,7 +1646,8 @@
     <string name="github_token">GitHub-token</string>
     <string name="github_token_configured">Konfigurerad</string>
     <string name="github_token_not_configured">Inte konfigurerad (valfritt, undviker API-gränser)</string>
-    <string name="github_token_hint">Används endast för att söka efter uppdateringar på GitHub. Publika arkiv kräver inga extra behörigheter. Lämna tomt och spara för att rensa.</string>
+    <string name="github_token_hint">Används endast för att söka efter uppdateringar på GitHub. Publika arkiv kräver inga extra behörigheter.</string>
+    <string name="github_token_invalid">Token innehåller ogiltiga tecken (mellanslag, radbrytningar eller icke-ASCII).</string>
     <string name="github_token_saved">GitHub-token sparad</string>
     <string name="github_token_cleared">GitHub-token rensad</string>
     <string name="github_token_show">Visa token</string>

@@ -1791,7 +1791,8 @@
     <string name="github_token">אסימון GitHub</string>
     <string name="github_token_configured">מוגדר</string>
     <string name="github_token_not_configured">לא מוגדר (אופציונלי, מונע מגבלות API)</string>
-    <string name="github_token_hint">משמש רק לבדיקת עדכונים ב-GitHub. מאגרים ציבוריים אינם דורשים הרשאות נוספות. השאר ריק ושמור כדי לנקות.</string>
+    <string name="github_token_hint">משמש רק לבדיקת עדכונים ב-GitHub. מאגרים ציבוריים אינם דורשים הרשאות נוספות.</string>
+    <string name="github_token_invalid">האסימון מכיל תווים לא חוקיים (רווחים, מעברי שורה או תווים שאינם ASCII).</string>
     <string name="github_token_saved">אסימון GitHub נשמר</string>
     <string name="github_token_cleared">אסימון GitHub נמחק</string>
     <string name="github_token_show">הצג אסימון</string>

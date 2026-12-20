@@ -1628,7 +1628,8 @@
     <string name="github_token">GitHub 토큰</string>
     <string name="github_token_configured">설정됨</string>
     <string name="github_token_not_configured">설정되지 않음 (선택 사항, API 제한 방지)</string>
-    <string name="github_token_hint">GitHub 업데이트 확인에만 사용됩니다. 공개 저장소에는 추가 권한이 필요하지 않습니다. 비워 두고 저장하면 삭제됩니다.</string>
+    <string name="github_token_hint">GitHub 업데이트 확인에만 사용됩니다. 공개 저장소에는 추가 권한이 필요하지 않습니다.</string>
+    <string name="github_token_invalid">토큰에 잘못된 문자(공백, 줄바꿈 또는 비 ASCII 문자)가 포함되어 있습니다.</string>
     <string name="github_token_saved">GitHub 토큰이 저장되었습니다</string>
     <string name="github_token_cleared">GitHub 토큰이 삭제되었습니다</string>
     <string name="github_token_show">토큰 표시</string>

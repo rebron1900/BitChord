@@ -1549,7 +1549,8 @@
     <string name="github_token">توکن GitHub</string>
     <string name="github_token_configured">پیکربندی شده</string>
     <string name="github_token_not_configured">پیکربندی نشده (اختیاری، جلوگیری از محدودیت API)</string>
-    <string name="github_token_hint">فقط برای بررسی به‌روزرسانی‌های GitHub استفاده می‌شود. مخازن عمومی نیاز به مجوز اضافه ندارند. برای پاک کردن، خالی بگذارید و ذخیره کنید.</string>
+    <string name="github_token_hint">فقط برای بررسی به‌روزرسانی‌های GitHub استفاده می‌شود. مخازن عمومی نیاز به مجوز اضافه ندارند.</string>
+    <string name="github_token_invalid">توکن شامل نویسه‌های نامعتبر است (فاصله، خط جدید یا غیر ASCII).</string>
     <string name="github_token_saved">توکن GitHub ذخیره شد</string>
     <string name="github_token_cleared">توکن GitHub پاک شد</string>
     <string name="github_token_show">نمایش توکن</string>

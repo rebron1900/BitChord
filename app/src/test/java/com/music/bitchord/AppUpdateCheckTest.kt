@@ -16,9 +16,14 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 
 class AppUpdateCheckTest {
+
+    private companion object {
+        const val NO_AUTH_HEADER = "<absent>"
+    }
 
     private lateinit var server: MockWebServer
     private val client = OkHttpClient()
@@ -393,10 +398,12 @@ class AppUpdateCheckTest {
     @Test
     fun webFallbackDoesNotCarryAuthorizationHeader() {
         val token = "ghp_secretMustNotLeak"
-        val authHeaders = mutableMapOf<String?, String?>()
+        val authHeaders = ConcurrentHashMap<String, String>()
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse {
-                authHeaders[request.path] = request.getHeader("Authorization")
+                request.path?.let { path ->
+                    authHeaders[path] = request.getHeader("Authorization") ?: NO_AUTH_HEADER
+                }
                 return when (request.path) {
                     "/api/releases/latest" -> MockResponse().setResponseCode(403)
                     "/rebron1900/BitChord/releases/latest" -> MockResponse()
@@ -422,7 +429,52 @@ class AppUpdateCheckTest {
         assertTrue(result is CheckResult.UpdateAvailable)
         assertEquals("Bearer $token", authHeaders["/api/releases/latest"])
         assertTrue(authHeaders.containsKey("/rebron1900/BitChord/releases/latest"))
-        assertNull(authHeaders["/rebron1900/BitChord/releases/latest"])
+        assertEquals(NO_AUTH_HEADER, authHeaders["/rebron1900/BitChord/releases/latest"])
+    }
+
+    @Test
+    fun apiRedirectDoesNotFollowOrLeakAuthorizationHeader() {
+        val token = "ghp_secretMustNotFollow"
+        val authHeaders = ConcurrentHashMap<String, String>()
+        val leakedHits = AtomicInteger(0)
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                request.path?.let { path ->
+                    authHeaders[path] = request.getHeader("Authorization") ?: NO_AUTH_HEADER
+                }
+                return when (request.path) {
+                    "/api/releases/latest" -> MockResponse()
+                        .setResponseCode(302)
+                        .setHeader("Location", "/leaked-target")
+                    "/leaked-target" -> {
+                        leakedHits.incrementAndGet()
+                        MockResponse().setResponseCode(200).setBody("{}")
+                    }
+                    "/rebron1900/BitChord/releases/latest" -> MockResponse()
+                        .setResponseCode(302)
+                        .setHeader("Location", "/rebron1900/BitChord/releases/tag/v1.11.4-fork")
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+
+        val result = AppUpdateChecker.checkForUpdate(
+            isTv = false,
+            apiUrl = apiUrl(),
+            latestPageUrl = pageUrl(),
+            currentVersion = "1.11.3",
+            supportedAbis = listOf("arm64-v8a"),
+            prefix = "BitChord-",
+            baseClient = client,
+            githubToken = token,
+            manual = false,
+        )
+
+        val update = (result as CheckResult.UpdateAvailable).info
+        assertEquals("1.11.4-fork", update.version)
+        assertEquals(0, leakedHits.get())
+        assertEquals("Bearer $token", authHeaders["/api/releases/latest"])
+        assertEquals(NO_AUTH_HEADER, authHeaders["/rebron1900/BitChord/releases/latest"])
     }
 
     @Test
@@ -462,10 +514,12 @@ class AppUpdateCheckTest {
     @Test
     fun tokenUnauthorizedFallsBackSilentlyOnAutoCheck() {
         val token = "ghp_expiredToken"
-        val authHeaders = mutableMapOf<String?, String?>()
+        val authHeaders = ConcurrentHashMap<String, String>()
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse {
-                authHeaders[request.path] = request.getHeader("Authorization")
+                request.path?.let { path ->
+                    authHeaders[path] = request.getHeader("Authorization") ?: NO_AUTH_HEADER
+                }
                 return when (request.path) {
                     "/api/releases/latest" -> MockResponse().setResponseCode(401)
                     "/rebron1900/BitChord/releases/latest" -> MockResponse()
@@ -492,7 +546,7 @@ class AppUpdateCheckTest {
         assertEquals("1.11.4-fork", update.version)
         assertNull(update.apkUrl)
         assertEquals("Bearer $token", authHeaders["/api/releases/latest"])
-        assertNull(authHeaders["/rebron1900/BitChord/releases/latest"])
+        assertEquals(NO_AUTH_HEADER, authHeaders["/rebron1900/BitChord/releases/latest"])
     }
 
     @Test

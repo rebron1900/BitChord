@@ -1753,7 +1753,8 @@
     <string name="github_token">GitHub トークン</string>
     <string name="github_token_configured">設定済み</string>
     <string name="github_token_not_configured">未設定（任意・API 制限を回避）</string>
-    <string name="github_token_hint">GitHub の更新確認にのみ使用されます。公開リポジトリでは追加権限は不要です。空欄のまま保存すると削除されます。</string>
+    <string name="github_token_hint">GitHub の更新確認にのみ使用されます。公開リポジトリでは追加権限は不要です。</string>
+    <string name="github_token_invalid">トークンに無効な文字（空白、改行、または非 ASCII 文字）が含まれています。</string>
     <string name="github_token_saved">GitHub トークンを保存しました</string>
     <string name="github_token_cleared">GitHub トークンを削除しました</string>
     <string name="github_token_show">トークンを表示</string>

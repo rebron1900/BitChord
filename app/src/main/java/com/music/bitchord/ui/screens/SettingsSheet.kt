@@ -34,6 +34,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.ScrollState
 import androidx.compose.material.icons.Icons
@@ -145,6 +146,7 @@ import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.withLink
@@ -2452,6 +2454,7 @@ fun SettingsScreen(
     if (showGithubTokenDialog) {
         var tokenInput by remember { mutableStateOf("") }
         var tokenVisible by remember { mutableStateOf(false) }
+        var tokenError by remember { mutableStateOf(false) }
         val hasSavedToken = githubToken.isNotBlank()
         AlertDialog(
             onDismissRequest = { showGithubTokenDialog = false },
@@ -2465,9 +2468,22 @@ fun SettingsScreen(
                     )
                     OutlinedTextField(
                         value = tokenInput,
-                        onValueChange = { tokenInput = it },
+                        onValueChange = {
+                            tokenInput = it
+                            if (tokenError) tokenError = false
+                        },
                         placeholder = { Text("ghp_... / github_pat_...") },
                         singleLine = true,
+                        isError = tokenError,
+                        supportingText = if (tokenError) {
+                            { Text(stringResource(R.string.github_token_invalid)) }
+                        } else {
+                            null
+                        },
+                        keyboardOptions = KeyboardOptions(
+                            keyboardType = KeyboardType.Password,
+                            autoCorrectEnabled = false,
+                        ),
                         visualTransformation = if (tokenVisible) {
                             VisualTransformation.None
                         } else {
@@ -2496,18 +2512,28 @@ fun SettingsScreen(
                 }
             },
             confirmButton = {
-                TextButton(onClick = {
-                    val cleaned = tokenInput.trim()
-                    AppSettings.setGithubToken(cleaned)
-                    showGithubTokenDialog = false
-                    Toast.makeText(
-                        context,
-                        context.getString(
-                            if (cleaned.isEmpty()) R.string.github_token_cleared else R.string.github_token_saved,
-                        ),
-                        Toast.LENGTH_SHORT,
-                    ).show()
-                }) {
+                TextButton(
+                    enabled = tokenInput.isNotBlank(),
+                    onClick = {
+                        val cleaned = tokenInput.trim()
+                        if (!AppUpdateChecker.isValidGithubToken(cleaned)) {
+                            tokenError = true
+                            Toast.makeText(
+                                context,
+                                context.getString(R.string.github_token_invalid),
+                                Toast.LENGTH_SHORT,
+                            ).show()
+                            return@TextButton
+                        }
+                        AppSettings.setGithubToken(cleaned)
+                        showGithubTokenDialog = false
+                        Toast.makeText(
+                            context,
+                            context.getString(R.string.github_token_saved),
+                            Toast.LENGTH_SHORT,
+                        ).show()
+                    },
+                ) {
                     Text(stringResource(R.string.save))
                 }
             },
