@@ -236,4 +236,39 @@ class RecommendationEngineTest {
         val legacy = RecommendationEngine.moodFor(now, emptyList(), emptyMap(), Random(1), nowMs)
         assertTrue(legacy.isCoreMood)
     }
+
+    @Test
+    fun moodSelectionHourHistogramChangesDistributionBetweenHighAndLowActivity() {
+        val now = LocalDateTime.of(2026, 12, 28, 10, 0) // 10:00 -> FOCUS / FEEL_GOOD / ENERGY suited
+        val suitedNames = RecommendationEngine.suitedMoodsForHour(now.hour).map { it.name }.toSet()
+        val highActivity = MutableList(24) { 10_000L }.apply { this[10] = 400_000L }
+        val lowActivity = MutableList(24) { 10_000L }.apply { this[10] = 100L }
+        val draws = 4_000
+
+        val highSuited = (1L..draws).count { seed ->
+            RecommendationEngine.moodFor(now, highActivity, emptyMap(), Random(seed), nowMs).name in suitedNames
+        }
+        val lowSuited = (1L..draws).count { seed ->
+            RecommendationEngine.moodFor(now, lowActivity, emptyMap(), Random(seed), nowMs).name in suitedNames
+        }
+        val highShare = highSuited.toDouble() / draws
+        val lowShare = lowSuited.toDouble() / draws
+        assertTrue(
+            highShare - lowShare > 0.2,
+            "hour histogram must modulate suited-vs-other distribution, not cancel out: high=$highShare low=$lowShare",
+        )
+    }
+
+    @Test
+    fun skipPenaltyUsesProvidedNowMsForSuppressionWindow() {
+        val signal = TrackSignal(earlySkips = 2, completes = 0, lastEarlySkipAtMs = nowMs)
+        val activeWindow = RecommendationEngine.skipPenalty(signal, false, FeedbackSnapshot(), nowMs = nowMs)
+        val expiredWindow = RecommendationEngine.skipPenalty(
+            signal,
+            false,
+            FeedbackSnapshot(),
+            nowMs = nowMs + RecommendationEngine.SKIP_SUPPRESSION_WINDOW_MS + 60_000L,
+        )
+        assertTrue(activeWindow > expiredWindow, "suppressedBoost must follow passed nowMs: active=$activeWindow expired=$expiredWindow")
+    }
 }

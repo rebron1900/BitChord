@@ -306,25 +306,38 @@ object TopPicks {
         // SWR cache-first path: a hit returns in ~0ms without network. Discovery
         // always re-applies strict exclusions (heard/liked/seed artist) on top.
         val cachedProvider = cachedQueueProvider
+        var partialCached: List<Song>? = null
         if (cachedProvider != null) {
             val cached = runCatching { cachedProvider.invoke(pick) }.getOrNull()
             if (!cached.isNullOrEmpty()) {
                 val usable = filterCachedQueue(pick, cached)
-                if (usable.isNotEmpty()) return Result.success(usable)
+                val enough = pick.kind != TopPickKind.DISCOVERY_STATION || usable.size >= MIN_FILTERED_QUEUE
+                if (usable.isNotEmpty() && enough) return Result.success(usable)
+                partialCached = usable.takeIf { it.isNotEmpty() }
             }
         }
+        // Discovery cache that was mostly depleted by new likes/plays falls back to a
+        // fresh live queue; only use the small filtered remainder if live fails.
         val live = queueLive(pick)
         val songs = live.getOrNull()
         if (!songs.isNullOrEmpty()) {
             runCatching { liveQueueListener?.invoke(pick, songs) }
+            return live
         }
+        if (partialCached != null) return Result.success(partialCached)
         return live
     }
 
-    private fun filterCachedQueue(pick: TopPick, songs: List<Song>): List<Song> {
+    internal fun filterCachedQueue(pick: TopPick, songs: List<Song>): List<Song> {
         if (pick.kind != TopPickKind.DISCOVERY_STATION) return songs
+        val feedback = runCatching { feedbackProvider?.invoke() }.getOrNull()
         val likedOverrides = LikeState.overrides.value.filterValues { it == LikeStatus.LIKE }.keys
-        val heard = pick.exclude.toSet() + likedOverrides
+        val feedbackLiked = feedback?.likedIds.orEmpty()
+        val locallyPlayed = feedback?.tracks.orEmpty().entries.asSequence()
+            .filter { it.value.lastPlayedAtMs > 0L || it.value.playMs > 0L || it.value.completes > 0 }
+            .map { it.key }
+            .toSet()
+        val heard = pick.exclude.toSet() + likedOverrides + feedbackLiked + locallyPlayed
         val seedArtist = pick.artistName?.takeIf { it.isNotBlank() }?.lowercase(Locale.ROOT)
         return songs.filter { song ->
             song.videoId !in heard &&

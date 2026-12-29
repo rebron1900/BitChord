@@ -2,6 +2,7 @@ package com.music.bitchord.data.recommend
 
 import android.content.Context
 import com.music.bitchord.data.TopPicks
+import com.music.bitchord.data.model.LikeStatus
 import com.music.bitchord.data.model.Song
 import com.music.bitchord.data.model.TopPick
 import com.music.bitchord.data.model.TopPickKind
@@ -22,6 +23,7 @@ import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import java.io.File
@@ -161,6 +163,10 @@ class RecommendationPrefetcher internal constructor(
     @Volatile
     private var currentAccountKey: String = safeAccountKey()
 
+    /** Bumped on every account switch / cache reset to invalidate in-flight requests. */
+    @Volatile
+    private var epoch: Long = 0L
+
     @Volatile
     private var entries: Map<String, CachedQueue> = emptyMap()
 
@@ -175,9 +181,11 @@ class RecommendationPrefetcher internal constructor(
     private val feedbackLock = Any()
     private val slotMutexes = ConcurrentHashMap<String, Mutex>()
     private val revalidatingJobs = ConcurrentHashMap<String, Job>()
+    private val consumptionRefillInFlight = java.util.Collections.synchronizedSet(HashSet<String>())
 
     private var feedbackPlaySignals = 0
     private var feedbackLikeSignals = 0
+    private var behavioralRefreshInFlight = false
 
     // T3 consumption tracking for the currently playing pre-generated station.
     @Volatile
@@ -212,9 +220,44 @@ class RecommendationPrefetcher internal constructor(
     fun ensureAccountCurrent() {
         val latest = safeAccountKey()
         if (latest == currentAccountKey) return
+        var changed = false
         synchronized(entriesLock) {
-            if (latest == currentAccountKey) return
-            currentAccountKey = latest
+            if (latest != currentAccountKey) {
+                currentAccountKey = latest
+                epoch++
+                entries = emptyMap()
+                activeStationKey = null
+                activeStationIds = emptySet()
+                synchronized(feedbackLock) {
+                    feedbackPlaySignals = 0
+                    feedbackLikeSignals = 0
+                }
+                changed = true
+            }
+        }
+        if (changed) {
+            cancelInFlightJobsForAccountChange()
+            runCatching { NeteaseRepository.clearRecommendationCaches() }
+            scope.launch { persistToDisk() }
+        }
+    }
+
+    private fun cancelInFlightJobsForAccountChange() {
+        val staleRevalidations = synchronized(revalidatingJobs) {
+            val jobs = revalidatingJobs.values.toList()
+            revalidatingJobs.clear()
+            jobs
+        }
+        staleRevalidations.forEach { it.cancel() }
+        startupJob?.cancel()
+        startupJob = null
+        consumptionRefillInFlight.clear()
+    }
+
+    fun clearAccountAndRewarm() {
+        synchronized(entriesLock) {
+            currentAccountKey = safeAccountKey()
+            epoch++
             entries = emptyMap()
             activeStationKey = null
             activeStationIds = emptySet()
@@ -223,17 +266,7 @@ class RecommendationPrefetcher internal constructor(
                 feedbackLikeSignals = 0
             }
         }
-        runCatching { NeteaseRepository.clearRecommendationCaches() }
-        scope.launch { persistToDisk() }
-    }
-
-    fun clearAccountAndRewarm() {
-        synchronized(entriesLock) {
-            currentAccountKey = safeAccountKey()
-            entries = emptyMap()
-            activeStationKey = null
-            activeStationIds = emptySet()
-        }
+        cancelInFlightJobsForAccountChange()
         runCatching { NeteaseRepository.clearRecommendationCaches() }
         scope.launch { persistToDisk() }
         scheduleStartupWarmup()
@@ -285,25 +318,67 @@ class RecommendationPrefetcher internal constructor(
      * - Stale but usable: returns queue immediately AND schedules silent revalidation.
      * - Miss: returns null so caller falls back to live generation + toast.
      */
-    fun immediateQueueForSWR(stationKey: String): List<Song>? = when (val res = lookup(stationKey)) {
-        is CacheLookup.Fresh -> {
-            recordExposure(res.entry.songs)
-            res.entry.songs
+    fun immediateQueueForSWR(stationKey: String): List<Song>? {
+        val res = lookup(stationKey)
+        val entry = when (res) {
+            is CacheLookup.Fresh -> res.entry
+            is CacheLookup.Stale -> res.entry
+            CacheLookup.Miss -> return null
         }
-        is CacheLookup.Stale -> {
-            recordExposure(res.entry.songs)
-            triggerRevalidate(stationKey)
-            res.entry.songs
+        val songs = if (stationKey == STATION_DISCOVERY) {
+            filterDiscoveryCachedSongs(entry.songs)
+        } else {
+            entry.songs
         }
-        CacheLookup.Miss -> null
+        if (stationKey == STATION_DISCOVERY && songs.size < MIN_DISCOVERY_SWR_QUEUE) {
+            // Cache was heavily depleted by new plays/likes since pre-generation:
+            // do not treat as a valid SWR hit — refill in background and let caller
+            // fall back to a fresh live Discovery queue.
+            if (res is CacheLookup.Fresh) triggerRevalidate(stationKey)
+            return null
+        }
+        recordExposure(songs)
+        if (res is CacheLookup.Stale) triggerRevalidate(stationKey)
+        return songs
+    }
+
+    /**
+     * Second-pass Discovery hard-contract filter on cached queues: removes tracks
+     * liked (session overrides, feedback snapshot, cached NetEase likelist) or played
+     * since pre-generation, plus tracks strongly suppressed by recent early skips.
+     */
+    private fun filterDiscoveryCachedSongs(songs: List<Song>): List<Song> {
+        if (songs.isEmpty()) return songs
+        val now = clock()
+        val store = PlaybackFeedbackStore.current()
+        val snapshot = store?.snapshot()
+        val overrideLikes = runCatching {
+            com.music.bitchord.data.LikeState.overrides.value
+                .filterValues { it == LikeStatus.LIKE }.keys
+        }.getOrDefault(emptySet())
+        val liked = (snapshot?.likedIds.orEmpty()) + overrideLikes + NeteaseRepository.cachedKnownLikedIds()
+        val playedIds = snapshot?.tracks.orEmpty().entries.asSequence()
+            .filter { (_, s) -> s.lastPlayedAtMs > 0L || s.playMs > 0L || s.completes > 0 }
+            .map { it.key }
+            .toHashSet()
+        return songs.filter { song ->
+            song.videoId !in liked &&
+                song.videoId !in playedIds &&
+                !RecommendationEngine.isSkipSuppressed(snapshot?.tracks?.get(song.videoId), song.videoId in liked, now)
+        }
     }
 
     /** Full T4 resolution including live fallback when cache is absent (used on fallback + tests). */
     suspend fun resolveQueue(stationKey: String, liveFallback: suspend () -> List<Song>): List<Song> {
+        ensureAccountCurrent()
         val immediate = immediateQueueForSWR(stationKey)
         if (!immediate.isNullOrEmpty()) return immediate
+        val requestAccountKey = currentAccountKey
+        val requestEpoch = epoch
         val live = liveFallback()
-        if (live.isNotEmpty()) storeQueue(stationKey, live, emptyMap())
+        if (live.isNotEmpty()) {
+            storeQueue(stationKey, live, emptyMap(), requestAccountKey, requestEpoch)
+        }
         return live
     }
 
@@ -316,10 +391,13 @@ class RecommendationPrefetcher internal constructor(
     /** Hook used by `TopPicks.liveQueueListener` after an uncached live generation. */
     fun cacheLiveQueueForPick(pick: TopPick, songs: List<Song>) {
         if (songs.isEmpty()) return
+        ensureAccountCurrent()
+        val requestAccountKey = currentAccountKey
+        val requestEpoch = epoch
         val key = stationKeyForPick(pick) ?: return
         val policy = policyFor(key)
         val queue = CachedQueue(
-            accountKey = currentAccountKey,
+            accountKey = requestAccountKey,
             stationKey = key,
             generatedAtMs = clock(),
             freshTtlMs = policy.freshTtlMs,
@@ -327,7 +405,7 @@ class RecommendationPrefetcher internal constructor(
             songs = songs.distinctBy { it.videoId },
             reasons = emptyMap(),
         )
-        putInMemoryAndPersistAsync(queue)
+        putInMemoryAndPersistAsync(queue, requestAccountKey, requestEpoch)
     }
 
     private fun triggerRevalidate(stationKey: String) {
@@ -366,19 +444,22 @@ class RecommendationPrefetcher internal constructor(
         val policy = policyFor(stationKey)
         val mutex = slotMutexes.getOrPut(stationKey) { Mutex() }
         return mutex.withLock {
+            ensureAccountCurrent()
             if (isInRateLimitBackoff()) {
                 false
             } else {
+                val requestAccountKey = currentAccountKey
+                val requestEpoch = epoch
                 val existing = entries[stationKey]
                 val freshThreshold = maxAgeForFreshCheckMs ?: policy.freshTtlMs
-                if (!force && existing != null && existing.accountKey == currentAccountKey && clock() - existing.generatedAtMs < freshThreshold) {
+                if (!force && existing != null && existing.accountKey == requestAccountKey && clock() - existing.generatedAtMs < freshThreshold) {
                     true
                 } else {
                     val signalsBefore = rateLimitSignalProvider()
                     val outcome = try {
                         val generated = generator(stationKey)
                         GenerationOutcome.Success(generated.first, generated.second)
-                    } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                    } catch (cancelled: CancellationException) {
                         throw cancelled
                     } catch (failure: Throwable) {
                         GenerationOutcome.Failure(failure)
@@ -397,7 +478,7 @@ class RecommendationPrefetcher internal constructor(
                                 false
                             } else {
                                 val queue = CachedQueue(
-                                    accountKey = currentAccountKey,
+                                    accountKey = requestAccountKey,
                                     stationKey = stationKey,
                                     generatedAtMs = clock(),
                                     freshTtlMs = policy.freshTtlMs,
@@ -405,9 +486,11 @@ class RecommendationPrefetcher internal constructor(
                                     songs = outcome.songs.distinctBy { it.videoId },
                                     reasons = outcome.reasons,
                                 )
-                                storeQueueNow(queue)
-                                recordExposure(queue.songs)
-                                true
+                                val stored = withContext(Dispatchers.IO) {
+                                    storeQueueNow(queue, requestAccountKey, requestEpoch)
+                                }
+                                if (stored) recordExposure(queue.songs)
+                                stored
                             }
                         }
                     }
@@ -421,11 +504,17 @@ class RecommendationPrefetcher internal constructor(
         data class Failure(val error: Throwable) : GenerationOutcome
     }
 
-    private fun storeQueue(stationKey: String, songs: List<Song>, reasons: Map<String, String>) {
+    private suspend fun storeQueue(
+        stationKey: String,
+        songs: List<Song>,
+        reasons: Map<String, String>,
+        expectedAccountKey: String,
+        expectedEpoch: Long,
+    ): Boolean = withContext(Dispatchers.IO) {
         val policy = policyFor(stationKey)
         storeQueueNow(
             CachedQueue(
-                accountKey = currentAccountKey,
+                accountKey = expectedAccountKey,
                 stationKey = stationKey,
                 generatedAtMs = clock(),
                 freshTtlMs = policy.freshTtlMs,
@@ -433,21 +522,37 @@ class RecommendationPrefetcher internal constructor(
                 songs = songs,
                 reasons = reasons,
             ),
+            expectedAccountKey,
+            expectedEpoch,
         )
     }
 
-    private fun storeQueueNow(queue: CachedQueue) {
-        synchronized(entriesLock) {
-            entries = entries + (queue.stationKey to queue)
+    /** Returns false (and writes nothing) if account or epoch moved on while generation ran. */
+    private fun storeQueueNow(queue: CachedQueue, expectedAccountKey: String, expectedEpoch: Long): Boolean {
+        ensureAccountCurrent()
+        val stored = synchronized(entriesLock) {
+            if (expectedAccountKey != currentAccountKey || expectedEpoch != epoch || queue.accountKey != currentAccountKey) {
+                false
+            } else {
+                entries = entries + (queue.stationKey to queue)
+                true
+            }
         }
-        persistToDiskBlocking()
+        if (!stored) return false
+        persistToDiskBlocking(expectedAccountKey, expectedEpoch)
+        return true
     }
 
-    private fun putInMemoryAndPersistAsync(queue: CachedQueue) {
-        synchronized(entriesLock) {
-            entries = entries + (queue.stationKey to queue)
+    private fun putInMemoryAndPersistAsync(queue: CachedQueue, expectedAccountKey: String, expectedEpoch: Long) {
+        val stored = synchronized(entriesLock) {
+            if (expectedAccountKey != currentAccountKey || expectedEpoch != epoch || queue.accountKey != currentAccountKey) {
+                false
+            } else {
+                entries = entries + (queue.stationKey to queue)
+                true
+            }
         }
-        scope.launch { persistToDisk() }
+        if (stored) scope.launch { persistToDisk() }
     }
 
     // ---- T1 & T2 batches -----------------------------------------------------
@@ -465,7 +570,9 @@ class RecommendationPrefetcher internal constructor(
         val topMoods = topMoodsProvider().take(3).map { "$STATION_MOOD_PREFIX${it.name}" }
         val groups = listOf(
             listOf(STATION_PERSONAL, STATION_DISCOVERY),
-            listOf(STATION_QUICK_PICKS, STATION_NEW_RELEASE),
+            // STATION_QUICK_PICKS is intentionally excluded until Home's Quick Picks
+            // list actually consumes it (dead warmup wastes NetEase rate budget).
+            listOf(STATION_NEW_RELEASE),
             topMoods,
         )
         val semaphore = Semaphore(PREWARM_CONCURRENCY)
@@ -538,21 +645,33 @@ class RecommendationPrefetcher internal constructor(
         if (isInRateLimitBackoff()) return false
         val due = synchronized(feedbackLock) {
             val thresholdHit = feedbackPlaySignals >= FEEDBACK_PLAY_THRESHOLD || feedbackLikeSignals >= FEEDBACK_LIKE_THRESHOLD
-            if (!thresholdHit || clock() - lastP0RefreshAtMs < FEEDBACK_REFRESH_COOLDOWN_MS) {
+            if (!thresholdHit || behavioralRefreshInFlight || clock() - lastP0RefreshAtMs < FEEDBACK_REFRESH_COOLDOWN_MS) {
                 false
             } else {
-                feedbackPlaySignals = 0
-                feedbackLikeSignals = 0
-                lastP0RefreshAtMs = clock()
+                behavioralRefreshInFlight = true
                 true
             }
         }
         if (!due) return false
-        // Run sequentially under single-flight mutexes to avoid doubling burst load.
-        val personalOk = refreshSlot(STATION_PERSONAL, force = true)
-        val discoveryOk = refreshSlot(STATION_DISCOVERY, force = true)
-        persistToDiskBlocking()
-        return personalOk || discoveryOk
+        return try {
+            // Run sequentially under single-flight mutexes to avoid doubling burst load.
+            val personalOk = refreshSlot(STATION_PERSONAL, force = true)
+            val discoveryOk = refreshSlot(STATION_DISCOVERY, force = true)
+            val succeeded = personalOk || discoveryOk
+            if (succeeded) {
+                synchronized(feedbackLock) {
+                    feedbackPlaySignals = 0
+                    feedbackLikeSignals = 0
+                    lastP0RefreshAtMs = clock()
+                }
+                withContext(Dispatchers.IO) { persistToDiskBlocking() }
+            }
+            // On failure / rate-limit backoff keep accumulated counters and cooldown timestamp
+            // so the next engagement signal can retry once conditions recover.
+            succeeded
+        } finally {
+            synchronized(feedbackLock) { behavioralRefreshInFlight = false }
+        }
     }
 
     /** T3 playback consumption progress; triggers next-batch generation at >=60%. */
@@ -560,7 +679,7 @@ class RecommendationPrefetcher internal constructor(
         ensureAccountCurrent()
         val entry = entries[stationKey] ?: return null
         if (entry.accountKey != currentAccountKey) return null
-        if (entry.consumedRatio >= CONSUMPTION_TRIGGER_RATIO) return null // already triggered for this generation
+        if (entry.consumedRatio >= CONSUMPTION_TRIGGER_RATIO) return null // already refilled this generation
         if (consumedRatio < CONSUMPTION_TRIGGER_RATIO) {
             synchronized(entriesLock) {
                 val latest = entries[stationKey] ?: return null
@@ -568,16 +687,25 @@ class RecommendationPrefetcher internal constructor(
                     entries = entries + (stationKey to latest.copy(consumedRatio = consumedRatio))
                 }
             }
+            persistToDiskAsync()
             return null
         }
-        // Do not mark as triggered while still inside the 10-minute grace window.
+        // Do not trigger while still inside the 10-minute grace window.
         if (nowMs - entry.generatedAtMs < CONSUMPTION_MIN_AGE_MS) return null
-        synchronized(entriesLock) {
-            val latest = entries[stationKey] ?: return null
-            entries = entries + (stationKey to latest.copy(consumedRatio = consumedRatio))
+        // Single-flight guard without latching consumedRatio >= 0.6 on failure.
+        if (!consumptionRefillInFlight.add(stationKey)) return null
+        return scope.launch {
+            try {
+                refreshSlot(stationKey, force = true)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } finally {
+                // Success replaces the entry with a fresh CachedQueue (consumedRatio = 0,
+                // new generatedAtMs + grace window). Failure/backoff leaves the old entry
+                // below 0.6 and releases the in-flight guard so a later tick can retry.
+                consumptionRefillInFlight.remove(stationKey)
+            }
         }
-        persistToDiskAsync()
-        return scope.launch { refreshSlot(stationKey, force = true) }
     }
 
     /** T3 player tick hook (called from PlaybackService's existing audio sampler). */
@@ -588,7 +716,13 @@ class RecommendationPrefetcher internal constructor(
         lastPlaybackTickAtMs = nowMs
         lastTickIndex = currentIndex
         val key = activeStationKey ?: return
-        if (songId !in activeStationIds) return
+        if (songId !in activeStationIds) {
+            // User moved on to a queue we did not start tracking: stop attributing its
+            // progress to the old station's consumption ratio.
+            activeStationKey = null
+            activeStationIds = emptySet()
+            return
+        }
         if (nowMs - previousTickAt < PLAYBACK_TICK_THROTTLE_MS && currentIndex == previousIndex) return
         val ratio = currentIndex.toFloat() / queueSize.toFloat()
         onConsumptionProgress(key, ratio, nowMs)
@@ -606,19 +740,24 @@ class RecommendationPrefetcher internal constructor(
 
     // ---- Disk I/O ------------------------------------------------------------
 
-    private fun persistToDiskBlocking() {
+    private fun persistToDiskBlocking(expectedAccountKey: String? = null, expectedEpoch: Long? = null) {
         if (cacheFile == null) return
-        persistToDiskBlockingLocked()
+        persistToDiskBlockingLocked(expectedAccountKey, expectedEpoch)
     }
 
-    private fun persistToDiskBlockingLocked() {
+    private fun persistToDiskBlockingLocked(expectedAccountKey: String? = null, expectedEpoch: Long? = null) {
         val f = cacheFile ?: return
-        val payload = StoredCacheFile(
-            entries = entries.values.filter { it.accountKey == currentAccountKey }.map(StoredQueue::from),
-            rateLimitBackoffUntilMs = rateLimitBackoffUntilMs,
-            lastP0RefreshAtMs = lastP0RefreshAtMs,
-        )
         synchronized(diskLock) {
+            // Snapshot INSIDE diskLock so a slower older write can never serialize an
+            // earlier snapshot over a newer one.
+            val payload = StoredCacheFile(
+                entries = entries.values.filter { it.accountKey == currentAccountKey }.map(StoredQueue::from),
+                rateLimitBackoffUntilMs = rateLimitBackoffUntilMs,
+                lastP0RefreshAtMs = lastP0RefreshAtMs,
+            )
+            if (expectedAccountKey != null && (expectedAccountKey != currentAccountKey || expectedEpoch != epoch)) {
+                return
+            }
             runCatching {
                 RecommendationDiskIo.writeAtomic(f, json.encodeToString(StoredCacheFile.serializer(), payload))
             }
@@ -684,6 +823,7 @@ class RecommendationPrefetcher internal constructor(
         private const val CONSUMPTION_MIN_AGE_MS = 10L * 60L * 1000L
         private const val PLAYBACK_BUSY_WINDOW_MS = 20_000L
         private const val PLAYBACK_TICK_THROTTLE_MS = 15_000L
+        private const val MIN_DISCOVERY_SWR_QUEUE = 12
 
         private val json = Json {
             ignoreUnknownKeys = true

@@ -204,8 +204,14 @@ class BitChordApplication : Application(), SingletonImageLoader.Factory, Configu
         // both live in this process — one owner, one directory.
         ListeningStats.init(this)
         // Local-only implicit feedback and pre-generated station queues (Spec v2).
-        com.music.bitchord.data.recommend.PlaybackFeedbackStore.init(this)
-        com.music.bitchord.data.recommend.RecommendationPrefetcher.init(this)
+        // Loaded on a background thread so JSON disk reads and WorkManager's Room
+        // enqueue transaction never block Application.onCreate on the main thread.
+        // Disk cache is loaded before `active` is published, so a non-null current()
+        // always means disk state is ready; early callers seeing null simply fall back.
+        thread(name = "startup-recommend") {
+            com.music.bitchord.data.recommend.PlaybackFeedbackStore.init(this)
+            com.music.bitchord.data.recommend.RecommendationPrefetcher.init(this)
+        }
         // After AppSettings, whose switch decides whether half of it runs.
         ArtistFacts.init(this)
         // One cache directory can only be opened once per process, and

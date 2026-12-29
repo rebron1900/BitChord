@@ -104,4 +104,82 @@ class ListeningRecorderFeedbackTest {
         assertEquals(0, store.trackSignal("nc-long")?.midSkips ?: 0)
         assertEquals(0, store.trackSignal("nc-long")?.earlySkips ?: 0)
     }
+
+    @Test
+    fun pauseResumeThenSwitchKeepsCumulativeSessionAndDoesNotMisclassifyEarlySkip() {
+        // Reviewer case 1: 180s track, 80s played -> pause -> resume -> 20s more -> switch.
+        val a = song("nc-pr-1")
+        ListeningRecorder.onSample(a, 180_000L)
+        advanceMs(80_000L, a, 180_000L)
+        ListeningRecorder.onStopped()
+        nowMs += 3_600_000L // paused for an hour
+        ListeningRecorder.onSample(a, 180_000L) // resume anchor, adds 0ms
+        advanceMs(20_000L, a, 180_000L) // total audible = 100s (reaches 90s threshold)
+        ListeningRecorder.onSample(song("nc-pr-2"), 180_000L)
+
+        assertEquals(0, store.trackSignal("nc-pr-1")?.earlySkips ?: 0)
+        assertEquals(0, store.trackSignal("nc-pr-1")?.midSkips ?: 0)
+        assertEquals(100_000L, store.trackSignal("nc-pr-1")?.playMs)
+
+        // Also verify sub-threshold case: 40s + 20s on a 400s track (threshold 200s) ->
+        // cumulative 60s is a midSkip (not earlySkip) and pause hour adds nothing.
+        val longA = song("nc-pr-long")
+        ListeningRecorder.onSample(longA, 400_000L)
+        advanceMs(40_000L, longA, 400_000L)
+        ListeningRecorder.onStopped()
+        nowMs += 3_600_000L
+        ListeningRecorder.onSample(longA, 400_000L)
+        advanceMs(20_000L, longA, 400_000L)
+        ListeningRecorder.onSample(song("nc-pr-3"), 180_000L)
+        assertEquals(0, store.trackSignal("nc-pr-long")?.earlySkips ?: 0)
+        assertEquals(1, store.trackSignal("nc-pr-long")?.midSkips)
+        assertEquals(60_000L, store.trackSignal("nc-pr-long")?.playMs)
+    }
+
+    @Test
+    fun longTrackCompleteThenPauseAndResumeDoesNotRecordSecondComplete() {
+        val longSong = song("nc-pc-long")
+        ListeningRecorder.onSample(longSong, 400_000L)
+        advanceMs(180_000L, longSong, 400_000L) // 80% of 400s capped at 180s -> complete #1
+        assertEquals(1, store.trackSignal("nc-pc-long")?.completes)
+        advanceMs(20_000L, longSong, 400_000L) // 200s total
+        ListeningRecorder.onStopped()
+        nowMs += 3_600_000L
+        ListeningRecorder.onSample(longSong, 400_000L) // resume anchor
+        advanceMs(180_000L, longSong, 400_000L) // another 180s after resume (380s total)
+
+        assertEquals("complete must be recorded at most once per track session", 1, store.trackSignal("nc-pc-long")?.completes)
+        assertEquals(380_000L, store.trackSignal("nc-pc-long")?.playMs)
+    }
+
+    @Test
+    fun exactInstantSkipAndEarlySkipBoundaryTimestamps() {
+        // 1.499s -> instant pass (excluded); 1.500s -> earlySkip.
+        val a = song("nc-bnd-a")
+        val b = song("nc-bnd-b")
+        ListeningRecorder.onSample(a, 180_000L)
+        nowMs += 1_499L
+        ListeningRecorder.onSample(a, 180_000L) // a accumulates exactly 1.499s of audible ticks
+        ListeningRecorder.onSample(b, 180_000L) // switch to b
+        assertEquals(0, store.trackSignal("nc-bnd-a")?.earlySkips ?: 0)
+        assertEquals(0, store.trackSignal("nc-bnd-a")?.midSkips ?: 0)
+
+        nowMs += 1_500L
+        ListeningRecorder.onSample(b, 180_000L) // b accumulates exactly 1.500s
+        val c = song("nc-bnd-c")
+        ListeningRecorder.onSample(c, 180_000L)
+        assertEquals(1, store.trackSignal("nc-bnd-b")?.earlySkips)
+
+        // 24.999s -> earlySkip; exactly 25.000s -> midSkip (threshold for 180s is 90s).
+        advanceMs(24_999L, c, 180_000L) // c accumulates 24.999s (in 5s audible ticks)
+        val d = song("nc-bnd-d")
+        ListeningRecorder.onSample(d, 180_000L)
+        assertEquals(1, store.trackSignal("nc-bnd-c")?.earlySkips)
+        assertEquals(0, store.trackSignal("nc-bnd-c")?.midSkips ?: 0)
+
+        advanceMs(25_000L, d, 180_000L) // d accumulates exactly 25.000s
+        ListeningRecorder.onSample(song("nc-bnd-e"), 180_000L)
+        assertEquals(0, store.trackSignal("nc-bnd-d")?.earlySkips ?: 0)
+        assertEquals(1, store.trackSignal("nc-bnd-d")?.midSkips)
+    }
 }

@@ -3811,7 +3811,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             _selectedChannelKey.value = profile.profileId
             _selectedChannelName.value = account.name
             _account.value = account
-            com.music.bitchord.data.recommend.RecommendationPrefetcher.current()?.clearAccountAndRewarm()
+            // NetEase account switches are observed via lastPrewarmAccountKey in loadAccount();
+            // a YouTube channel/profile switch does not change NetEase uid:revision, so do
+            // not wipe valid pre-generated cache here.
             _channels.value = emptyList()
             _signedIn.value = true
 

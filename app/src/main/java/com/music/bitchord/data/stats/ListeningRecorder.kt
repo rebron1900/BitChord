@@ -93,6 +93,13 @@ object ListeningRecorder {
             completeRecorded = false
             return
         }
+        if (lastSampleAt == 0L) {
+            // Resumed from pause/stop on the same track: anchor wall clock only,
+            // keep cumulative session listening time and completion state.
+            lastSampleAt = now
+            if (durationMs > 0L) lastDurationMs = durationMs
+            return
+        }
         val step = (now - lastSampleAt).coerceIn(0L, MAX_STEP_MS)
         lastSampleAt = now
         if (durationMs > 0L) lastDurationMs = durationMs
@@ -148,22 +155,19 @@ object ListeningRecorder {
     }
 
     /**
-     * Playback stopped, paused, or moved on.
+     * Playback paused, stopped, or temporarily disconnected (e.g. Cast switch).
      *
-     * Forgetting the current track is what makes the *next* tick anchor rather
-     * than contribute: without it, a player paused for an afternoon would hand
-     * [MAX_STEP_MS] of listening to whatever was on screen when it resumed.
+     * Only detaches the wall-clock anchor ([lastSampleAt] = 0) so the pause gap is
+     * never counted as listening on resume. Keeps [currentId], [playedThisTrack],
+     * [playCounted] and [completeRecorded] intact for the same track's session: a
+     * pause/resume is not a new listen, must not turn 100s of real listening into an
+     * early skip, and must not allow a second `complete` on a long track. Never
+     * records a skip itself.
      */
     @Synchronized
     fun onStopped() {
         // Pause / stop / app kill: never counted as a skip.
-        currentId = null
-        currentSong = null
-        playedThisTrack = 0L
-        lastDurationMs = 0L
-        playCounted = false
-        completeRecorded = false
-        samplesSinceFlush = 0
+        lastSampleAt = 0L
         ListeningStats.flush()
     }
 

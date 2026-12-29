@@ -888,6 +888,17 @@ object NeteaseRepository {
     suspend fun likedIds(client: NeteaseGateway = NeteaseService.gateway()): List<Long> =
         fetchLikedIdsOrNull(client) ?: emptyList<Long>()
 
+    /**
+     * Liked song ids already in memory from the current account's cached taste
+     * snapshot. Never touches network or disk — used for instant Discovery cache filtering.
+     */
+    fun cachedKnownLikedIds(): Set<String> = runCatching {
+        val cached = tasteCache ?: return@runCatching emptySet()
+        val state = NeteaseService.gateway().sessions.state.value
+        val uid = state.profile?.uid?.takeIf { state.loggedIn && !state.stale } ?: return@runCatching emptySet()
+        if (cached.uid == uid && cached.revision == state.revision) cached.likedIdStrings else emptySet()
+    }.getOrDefault(emptySet())
+
     suspend fun likedSongs(client: NeteaseGateway = NeteaseService.gateway()): List<Song> =
         songsByIds(likedIds(client), client)
 

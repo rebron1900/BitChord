@@ -7,6 +7,7 @@ import com.music.bitchord.data.netease.NeteaseRateLimitMonitor
 import com.music.bitchord.data.recommend.PlaybackFeedbackStore
 import com.music.bitchord.data.recommend.RecommendationPrefetcher
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
@@ -33,6 +34,8 @@ class RecommendationPrefetcherTest {
     @After
     fun tearDown() {
         PlaybackFeedbackStore.current()?.onEngagement = null
+        PlaybackFeedbackStore.installInstanceForTest(null)
+        com.music.bitchord.data.LikeState.clear()
     }
 
     private fun song(id: String, artistNum: Int) = Song(
@@ -285,5 +288,161 @@ class RecommendationPrefetcherTest {
         nowMs += 70L * 60L * 1000L
         pf.prewarmPeriodic()
         assertTrue("near-expiry slots (<30min remaining) must be refreshed by T2", "personal" in keys)
+    }
+
+    @Test
+    fun inFlightOldAccountGenerationNeverWritesToNewAccountMemoryOrDisk() = runBlocking {
+        var accountKey = "100:1"
+        val startedA = CompletableDeferred<Unit>()
+        val releaseA = CompletableDeferred<Unit>()
+        val fromA = batch("fromA")
+        val liveB = batch("fromB")
+
+        val pf = newPrefetcher(
+            accountProvider = { accountKey },
+            generator = { _ ->
+                startedA.complete(Unit)
+                releaseA.await() // simulate slow network ignoring cancellation
+                fromA to emptyMap()
+            },
+        )
+
+        val deferred = async(kotlinx.coroutines.Dispatchers.Default) {
+            pf.refreshSlot("personal", force = true)
+        }
+        withTimeout(5_000) { startedA.await() }
+
+        // Switch account while A's request is still in flight.
+        accountKey = "200:2"
+        assertEquals("200:2", pf.currentAccountKey())
+        assertNull(pf.getCachedQueue("personal"))
+
+        releaseA.complete(Unit)
+        assertFalse("stale account generation must be rejected by epoch/account guard", withTimeout(5_000) { deferred.await() })
+        pf.flushNow()
+        assertNull("B must never see A's queue under its own account key", pf.getCachedQueue("personal"))
+        assertNull(pf.immediateQueueForSWR("personal"))
+        assertFalse("disk cache must not contain A's tracks after account switch", cacheFile().readText().contains("fromA-0"))
+
+        // Live fallback started under one account that finishes after switching is also discarded.
+        accountKey = "300:3"
+        pf.ensureAccountCurrent()
+        var switchDuringLive = false
+        val liveOut = pf.resolveQueue("personal") {
+            accountKey = "400:4"
+            switchDuringLive = true
+            liveB
+        }
+        assertTrue(switchDuringLive)
+        assertEquals(liveB.map { it.videoId }, liveOut.map { it.videoId })
+        pf.flushNow()
+        assertNull("live fallback must not be stored under a different account after mid-flight change", pf.getCachedQueue("personal"))
+        assertFalse(cacheFile().readText().contains("fromB-0"))
+    }
+
+    @Test
+    fun discoverySwrFiltersNewPlaysAndLikesAndFallsBackWhenDepleted() = runBlocking {
+        val store = PlaybackFeedbackStore(file = null)
+        PlaybackFeedbackStore.installInstanceForTest(store)
+        val tracks = batch("disc", count = 30)
+        val pf = newPrefetcher(generator = { key ->
+            if (key == RecommendationPrefetcher.STATION_DISCOVERY) tracks to emptyMap() else batch("other") to emptyMap()
+        })
+        assertTrue(pf.refreshSlot(RecommendationPrefetcher.STATION_DISCOVERY, force = true))
+
+        // Songs played after pre-generation and newly liked songs are excluded on cache read.
+        nowMs += 1_000L
+        store.recordPlayTime(tracks[0], 20_000L, nowMs)
+        store.recordPlayTime(tracks[1], 5_000L, nowMs)
+        com.music.bitchord.data.LikeState.set(tracks[2].videoId, com.music.bitchord.data.model.LikeStatus.LIKE)
+
+        val filtered = pf.immediateQueueForSWR(RecommendationPrefetcher.STATION_DISCOVERY)
+        assertNotNull(filtered)
+        val ids = filtered!!.map { it.videoId }.toSet()
+        assertEquals(27, ids.size)
+        assertFalse(tracks[0].videoId in ids)
+        assertFalse(tracks[1].videoId in ids)
+        assertFalse(tracks[2].videoId in ids)
+
+        // Deplete below minimum usable queue (leave only 5 of 30 unplayed): must not serve as hit.
+        for (i in 3 until 25) store.recordPlayTime(tracks[i], 10_000L, nowMs)
+        assertNull(pf.immediateQueueForSWR(RecommendationPrefetcher.STATION_DISCOVERY))
+
+        val liveFresh = batch("live-disc", count = 30)
+        val resolved = pf.resolveQueue(RecommendationPrefetcher.STATION_DISCOVERY) { liveFresh }
+        assertEquals(liveFresh.map { it.videoId }, resolved.map { it.videoId })
+    }
+
+    @Test
+    fun consumptionRefillFailureOrBackoffReleasesLatchAndRetriesAfterRecovery() = runBlocking {
+        val calls = AtomicInteger(0)
+        var failWithRateLimit = false
+        val pf = newPrefetcher(generator = { _ ->
+            val n = calls.incrementAndGet()
+            if (failWithRateLimit) {
+                throw NeteaseException("rate limited", 429, NeteaseException.Kind.RATE_LIMITED)
+            }
+            if (n == 1) batch("gen1") to emptyMap() else batch("gen$n") to emptyMap()
+        })
+        assertTrue(pf.refreshSlot("personal", force = true))
+        nowMs += 20L * 60L * 1000L // past 10min grace
+
+        failWithRateLimit = true
+        val failedJob = pf.onConsumptionProgress("personal", 0.65f)
+        assertNotNull(failedJob)
+        failedJob!!.join()
+        assertTrue("429 during refill must enter rate-limit backoff", pf.isInRateLimitBackoff())
+        assertTrue("failed refill must not latch consumedRatio >= 0.6", pf.getCachedQueue("personal")!!.consumedRatio < 0.6f)
+        assertEquals("gen1-0", pf.getCachedQueue("personal")?.songs?.first()?.videoId)
+
+        // While still in backoff, subsequent ticks do not spam network.
+        val callsAtBackoff = calls.get()
+        pf.onConsumptionProgress("personal", 0.70f)?.join()
+        assertEquals(callsAtBackoff, calls.get())
+
+        // After backoff lifts, next consumption tick retries and succeeds.
+        nowMs += RecommendationPrefetcher.RATE_LIMIT_BACKOFF_MS + 60_000L
+        failWithRateLimit = false
+        val retryJob = pf.onConsumptionProgress("personal", 0.70f)
+        assertNotNull("retry after backoff/network recovery must trigger a new refill job", retryJob)
+        retryJob!!.join()
+        assertEquals(callsAtBackoff + 1, calls.get())
+        assertEquals("gen3-0", pf.getCachedQueue("personal")?.songs?.first()?.videoId)
+    }
+
+    @Test
+    fun quickPicksSlotIsNotWarmedByT1OrT2UntilConsumed() = runBlocking {
+        val requested = mutableListOf<String>()
+        val pf = newPrefetcher(generator = { key ->
+            synchronized(requested) { requested += key }
+            batch(key.take(4)) to emptyMap()
+        })
+        pf.prewarmStartup()
+        nowMs += 3L * 3_600_000L
+        pf.prewarmPeriodic()
+        assertTrue(RecommendationPrefetcher.STATION_PERSONAL in requested)
+        assertTrue(RecommendationPrefetcher.STATION_NEW_RELEASE in requested)
+        assertFalse("dead quick_picks slot must not consume prewarm budget", RecommendationPrefetcher.STATION_QUICK_PICKS in requested)
+    }
+
+    @Test
+    fun behavioralRefreshKeepsCountersOnFailureSoRetrySucceeds() = runBlocking {
+        var failNow = true
+        val refreshed = mutableListOf<String>()
+        val pf = newPrefetcher(generator = { key ->
+            if (failNow) emptyList<Song>() to emptyMap()
+            else {
+                refreshed += key
+                batch("ok") to emptyMap()
+            }
+        })
+        repeat(5) { pf.recordEngagementSignal(isLike = false) }
+        assertFalse(pf.tryBehavioralRefresh())
+        assertTrue(refreshed.isEmpty())
+
+        // Immediately retry (no cooldown should have been recorded on failure).
+        failNow = false
+        assertTrue(pf.tryBehavioralRefresh())
+        assertEquals(setOf("personal", "discovery"), refreshed.toSet())
     }
 }

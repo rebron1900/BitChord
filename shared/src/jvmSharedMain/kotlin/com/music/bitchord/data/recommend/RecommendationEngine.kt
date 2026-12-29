@@ -166,7 +166,13 @@ object RecommendationEngine {
     }
 
     /** Early-skip + artist-level skip pressure normalized to `[0, 1]`. */
-    fun skipPenalty(signal: TrackSignal?, liked: Boolean, snapshot: FeedbackSnapshot, song: Song? = null): Double {
+    fun skipPenalty(
+        signal: TrackSignal?,
+        liked: Boolean,
+        snapshot: FeedbackSnapshot,
+        song: Song? = null,
+        nowMs: Long = System.currentTimeMillis(),
+    ): Double {
         val pos = positiveWeight(signal, liked)
         val neg = negativeWeight(signal)
         val trackSkip = (neg / (pos + neg + 2.0)).coerceIn(0.0, 1.0)
@@ -180,7 +186,7 @@ object RecommendationEngine {
                 (aNeg / (aPos + aNeg + 2.0)).coerceIn(0.0, 1.0)
             }.max()
         }
-        val suppressedBoost = if (isSkipSuppressed(signal, liked)) 0.5 else 0.0
+        val suppressedBoost = if (isSkipSuppressed(signal, liked, nowMs)) 0.5 else 0.0
         return (0.7 * trackSkip + 0.3 * artistSkip + suppressedBoost).coerceIn(0.0, 1.0)
     }
 
@@ -293,7 +299,7 @@ object RecommendationEngine {
             0.22 * artistAffinityScore(keys, snapshot, nowMs, taste) +
             0.14 * implicitRate(signal, liked) -
             0.28 * fatiguePenalty(signal, nowMs) -
-            0.35 * skipPenalty(signal, liked, snapshot, song) +
+            0.35 * skipPenalty(signal, liked, snapshot, song, nowMs) +
             noveltyWeight * noveltyBonus(signal, keys, snapshot, taste) +
             preferredBonus
     }
@@ -683,10 +689,17 @@ object RecommendationEngine {
         val total = if (hourHistogram.size >= 24) hourHistogram.sum() else 0L
         val avg = if (total > 0L) total / 24.0 else 1.0
         val current = if (hourHistogram.size >= 24) hourHistogram.getOrElse(now.hour) { 0L } else avg.toLong()
-        val activityFactor = if (avg > 0.0) (current / avg).coerceIn(0.6, 1.6) else 1.0
+        // Relative activity of THIS hour vs the listener's 24h average. Must modulate
+        // per-mood weights differently: a single common multiplier cancels out in roulette
+        // normalization (w_i*f / Σw_j*f == w_i / Σw_j).
+        val activityRatio = if (avg > 0.0 && hourHistogram.size >= 24) (current / avg).coerceIn(0.2, 3.0) else 1.0
+        // Busy listening hours exploit time-of-day suited moods harder (sharper prior,
+        // less random exploration); quiet hours flatten the prior and lean on TS exploration.
+        val suitedPrior = (1.5 + 3.5 * activityRatio).coerceIn(2.0, 12.0)
+        val tsExploreWeight = (1.5 - 0.35 * activityRatio).coerceIn(0.4, 1.5)
 
         val weights = core.map { mood ->
-            val prior = if (mood in suited) 6.0 else 1.0
+            val prior = if (mood in suited) suitedPrior else 1.0
             val bandit = moodBandits[mood.name]
             val decay = if (bandit != null && bandit.updatedAtMs > 0L) {
                 halfLifeWeight(nowMs - bandit.updatedAtMs, LONG_HALF_LIFE_MS)
@@ -696,7 +709,7 @@ object RecommendationEngine {
             val alpha = (if (bandit != null) 1.0 + (bandit.alpha - 1.0) * decay else 1.0).coerceAtLeast(0.1)
             val beta = (if (bandit != null) 1.0 + (bandit.beta - 1.0) * decay else 1.0).coerceAtLeast(0.1)
             val ts = sampleBeta(alpha, beta, random)
-            prior * activityFactor * (0.5 + ts)
+            prior * (0.5 + tsExploreWeight * ts)
         }
         var roll = random.nextDouble() * weights.sum()
         for (i in core.indices) {

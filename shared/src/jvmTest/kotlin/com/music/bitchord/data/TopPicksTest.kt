@@ -428,4 +428,54 @@ class TopPicksTest {
             LikeState.clear()
         }
     }
+
+    @Test
+    fun discoveryCachedQueueExcludesNewLikesFeedbackLikesAndPlayedTracks() = runBlocking {
+        try {
+            LikeState.clear()
+            val tracks = (0 until 20).map { i ->
+                val ref = ArtistRef("Artist $i", "ncmart:a$i")
+                song("Track $i", ref, id = "cache-t$i")
+            }
+            val pick = TopPick(
+                kind = TopPickKind.DISCOVERY_STATION,
+                title = "Discover",
+                watch = WatchTarget(playlistId = "ncm-mix:discover"),
+                exclude = listOf("cache-t0"),
+            )
+            LikeState.set("cache-t1", LikeStatus.LIKE)
+            TopPicks.feedbackProvider = {
+                com.music.bitchord.data.recommend.FeedbackSnapshot(
+                    likedIds = setOf("cache-t2"),
+                    tracks = mapOf(
+                        "cache-t3" to com.music.bitchord.data.recommend.TrackSignal(
+                            playMs = 45_000L,
+                            lastPlayedAtMs = System.currentTimeMillis(),
+                        ),
+                    ),
+                )
+            }
+            TopPicks.cachedQueueProvider = { tracks }
+
+            val filtered = TopPicks.filterCachedQueue(pick, tracks)
+            assertEquals(16, filtered.size)
+            val ids = filtered.map { it.videoId }.toSet()
+            assertFalse("cache-t0" in ids)
+            assertFalse("cache-t1" in ids, "session LikeState like must be filtered from Discovery cache")
+            assertFalse("cache-t2" in ids, "feedback likedIds must be filtered from Discovery cache")
+            assertFalse("cache-t3" in ids, "locally played track must be filtered from Discovery cache")
+
+            // Sufficient remaining pool (>=12) is returned straight from cache via queue().
+            val served = TopPicks.queue(pick).getOrThrow()
+            assertEquals(ids, served.map { it.videoId }.toSet())
+
+            // Seed artist exclusion still applies on cached fallback.
+            val seedPick = pick.copy(artistName = "Artist 5")
+            assertTrue(TopPicks.filterCachedQueue(seedPick, tracks).none { it.artist == "Artist 5" })
+        } finally {
+            TopPicks.cachedQueueProvider = null
+            TopPicks.feedbackProvider = null
+            LikeState.clear()
+        }
+    }
 }

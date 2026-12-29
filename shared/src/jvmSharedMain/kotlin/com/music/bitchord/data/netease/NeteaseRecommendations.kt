@@ -345,6 +345,7 @@ internal object NeteaseRecommendations {
         simiSourcesById: Map<String, Set<String>> = emptyMap(),
     ): List<ScoredCandidate> {
         val taste = buildTasteProfile(liked = liked, recent = recent, daily = daily + forYou).toTasteSets()
+        val extraLikedIds = taste.likedSongIds
         val byId = LinkedHashMap<String, RankCandidate>()
 
         fun put(song: Song, sources: Set<String>, bucket: PersonalBucket) {
@@ -357,13 +358,13 @@ internal object NeteaseRecommendations {
         }
 
         for (song in daily) {
-            if (!isSuppressed(song, feedback, nowMs)) put(song, setOf("daily"), PersonalBucket.DAILY)
+            if (!isSuppressed(song, feedback, nowMs, extraLikedIds)) put(song, setOf("daily"), PersonalBucket.DAILY)
         }
         for (song in forYou) {
-            if (!isSuppressed(song, feedback, nowMs)) put(song, setOf("forYou"), PersonalBucket.FOR_YOU_AND_SIMI)
+            if (!isSuppressed(song, feedback, nowMs, extraLikedIds)) put(song, setOf("forYou"), PersonalBucket.FOR_YOU_AND_SIMI)
         }
         for (song in simiAndRadio) {
-            if (!isSuppressed(song, feedback, nowMs)) {
+            if (!isSuppressed(song, feedback, nowMs, extraLikedIds)) {
                 put(song, simiSourcesById[song.videoId] ?: setOf("simi"), PersonalBucket.FOR_YOU_AND_SIMI)
             }
         }
@@ -380,11 +381,11 @@ internal object NeteaseRecommendations {
             }
         }
         for (song in exploreSongs) {
-            if (!isSuppressed(song, feedback, nowMs)) put(song, setOf("explore"), PersonalBucket.EXPLORE)
+            if (!isSuppressed(song, feedback, nowMs, extraLikedIds)) put(song, setOf("explore"), PersonalBucket.EXPLORE)
         }
         // High-completion tracks cooled >=3 days also qualify as revisit anchors.
         for ((id, signal) in feedback.tracks) {
-            if (signal.completes >= 3 && !isSuppressedForId(id, signal, feedback, nowMs) &&
+            if (signal.completes >= 3 && !isSuppressedForId(id, signal, feedback, nowMs, extraLikedIds) &&
                 nowMs - signal.lastPlayedAtMs >= RecommendationEngine.FAVORITES_COOLDOWN_MS
             ) {
                 val match = (daily + forYou + liked + exploreSongs).firstOrNull { it.videoId == id }
@@ -392,7 +393,7 @@ internal object NeteaseRecommendations {
             }
         }
         for (song in recent) {
-            if (song.videoId !in byId && song.videoId !in fallbackIds && !isSuppressed(song, feedback, nowMs)) {
+            if (song.videoId !in byId && song.videoId !in fallbackIds && !isSuppressed(song, feedback, nowMs, extraLikedIds)) {
                 fallbackIds += song.videoId
                 fallbackCandidates += RankCandidate(song, setOf("recent"))
             }
@@ -415,11 +416,26 @@ internal object NeteaseRecommendations {
         )
     }
 
-    private fun isSuppressed(song: Song, feedback: FeedbackSnapshot, nowMs: Long): Boolean =
-        RecommendationEngine.isSkipSuppressed(feedback.tracks[song.videoId], song.videoId in feedback.likedIds, nowMs)
+    private fun isSuppressed(
+        song: Song,
+        feedback: FeedbackSnapshot,
+        nowMs: Long,
+        extraLikedIds: Set<String> = emptySet(),
+    ): Boolean =
+        RecommendationEngine.isSkipSuppressed(
+            feedback.tracks[song.videoId],
+            song.videoId in feedback.likedIds || song.videoId in extraLikedIds,
+            nowMs,
+        )
 
-    private fun isSuppressedForId(id: String, signal: com.music.bitchord.data.recommend.TrackSignal, feedback: FeedbackSnapshot, nowMs: Long): Boolean =
-        RecommendationEngine.isSkipSuppressed(signal, id in feedback.likedIds, nowMs)
+    private fun isSuppressedForId(
+        id: String,
+        signal: com.music.bitchord.data.recommend.TrackSignal,
+        feedback: FeedbackSnapshot,
+        nowMs: Long,
+        extraLikedIds: Set<String> = emptySet(),
+    ): Boolean =
+        RecommendationEngine.isSkipSuppressed(signal, id in feedback.likedIds || id in extraLikedIds, nowMs)
 
     fun assembleDiscoveryQueue(
         candidates: List<Song>,
@@ -468,7 +484,13 @@ internal object NeteaseRecommendations {
             .asSequence()
             .filter { it.videoId !in excludedIds && it.title.isNotBlank() }
             .distinctBy { it.videoId }
-            .filter { !RecommendationEngine.isSkipSuppressed(feedback.tracks[it.videoId], false, nowMs) }
+            .filter {
+                !RecommendationEngine.isSkipSuppressed(
+                    feedback.tracks[it.videoId],
+                    it.videoId in feedback.likedIds,
+                    nowMs,
+                )
+            }
             .map { song ->
                 val sources = sourceTagsById[song.videoId] ?: setOf("explore")
                 RankCandidate(
