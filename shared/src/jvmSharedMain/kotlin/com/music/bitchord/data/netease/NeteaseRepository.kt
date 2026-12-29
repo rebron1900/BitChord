@@ -174,7 +174,7 @@ object NeteaseRepository {
     private val styleListCacheMutex = Mutex()
     private val moodQueueCache = ConcurrentHashMap<String, CachedMoodQueue>()
 
-    internal fun clearRecommendationCaches() {
+    fun clearRecommendationCaches() {
         synchronized(cacheStateLock) {
             lastCacheAccountKey = null
             tasteCache = null

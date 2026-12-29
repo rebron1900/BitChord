@@ -1895,6 +1895,12 @@ private fun BitChordApp(
                     return@launch
                 }
                 val sourceId = pick.watch?.playlistId ?: pick.mood?.name
+                // T3: track this pre-generated station's playback consumption (>=60% triggers next batch).
+                com.music.bitchord.data.recommend.RecommendationPrefetcher.current()
+                    ?.onStationQueueStarted(
+                        com.music.bitchord.data.recommend.RecommendationPrefetcher.stationKeyForPick(pick),
+                        songs,
+                    )
                 val station = songs.map {
                     it.copy(
                         radioName = label,

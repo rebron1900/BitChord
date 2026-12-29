@@ -37,4 +37,7 @@
     <!-- Other devices' listening and what this one last uploaded: Drive sync's, and re-fetched from Drive. -->
     <exclude domain="file" path="listening-peers/" />
     <exclude domain="file" path="listening-synced/" />
+    <!-- Device-regenerable pre-generated recommendation queues and local feedback. -->
+    <exclude domain="file" path="recommendation_cache.json" />
+    <exclude domain="file" path="playback_feedback.json" />
 </full-backup-content>

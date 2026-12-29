@@ -8032,6 +8032,8 @@ class PlaybackService : MediaLibraryService() {
                     // makes it the right place to count from.
                     player.currentMediaItem?.toSong()?.let {
                         ListeningRecorder.onSample(it, player.duration)
+                        com.music.bitchord.data.recommend.RecommendationPrefetcher.current()
+                            ?.onPlaybackTick(it.videoId, player.currentMediaItemIndex, player.mediaItemCount)
                     }
                     // Only two primitive preference values. Queue JSON is
                     // written from onTimelineChanged, never from this loop.

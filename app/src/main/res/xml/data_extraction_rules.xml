@@ -30,6 +30,8 @@
         <!-- Other devices' listening and what this one last uploaded: Drive sync's, and re-fetched from Drive. -->
         <exclude domain="file" path="listening-peers/" />
         <exclude domain="file" path="listening-synced/" />
+        <exclude domain="file" path="recommendation_cache.json" />
+        <exclude domain="file" path="playback_feedback.json" />
     </cloud-backup>
     <device-transfer>
         <exclude domain="sharedpref" path="bitchord_auth.xml" />
@@ -57,5 +59,7 @@
         <!-- Other devices' listening and what this one last uploaded: Drive sync's, and re-fetched from Drive. -->
         <exclude domain="file" path="listening-peers/" />
         <exclude domain="file" path="listening-synced/" />
+        <exclude domain="file" path="recommendation_cache.json" />
+        <exclude domain="file" path="playback_feedback.json" />
     </device-transfer>
 </data-extraction-rules>

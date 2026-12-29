@@ -197,6 +197,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private val _topPicksLoading = MutableStateFlow(false)
     val topPicksLoading: StateFlow<Boolean> = _topPicksLoading.asStateFlow()
     private var topPicksJob: Job? = null
+    private var lastPrewarmAccountKey: String? = null
 
     private val _explore = MutableStateFlow<UiState<List<MoodGenreSection>>>(UiState.Loading)
     val explore: StateFlow<UiState<List<MoodGenreSection>>> = _explore.asStateFlow()
@@ -755,6 +756,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val previous = likeStatusOf(videoId)
         if (previous == status) return
         LikeState.set(videoId, status)
+        com.music.bitchord.data.recommend.PlaybackFeedbackStore.current()?.recordLikeChange()
         com.music.bitchord.connect.LanConnect.announceLike(videoId, status)
         viewModelScope.launch {
             YtMusicRepository.rate(videoId, status).fold(
@@ -1730,6 +1732,15 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             }
             if (identity != listenerKey()) return@launch
             _account.value = account
+            run {
+                val prefetcher = com.music.bitchord.data.recommend.RecommendationPrefetcher.current()
+                if (prefetcher != null) {
+                    val key = prefetcher.currentAccountKey()
+                    val prev = lastPrewarmAccountKey
+                    lastPrewarmAccountKey = key
+                    if (prev != null && prev != key) prefetcher.clearAccountAndRewarm()
+                }
+            }
             // A channel picked in the in-app browser arrives as ids and nothing
             // else — the page's `ytcfg` never says what the channel is called.
             // The account menu, asked *as* that channel, answers with its name,
@@ -1965,6 +1976,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     }
                 }
             }
+            // T1 pre-generation: once Home settles (or 3s timeout), idle-warm missing slots.
+            launch {
+                withTimeoutOrNull(3_000L) { _home.first { it !is UiState.Loading } }
+                com.music.bitchord.data.recommend.RecommendationPrefetcher.current()?.onHomeReadyOrTimeout()
+            }
         }
     }
 
@@ -2015,6 +2031,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                                 photos = AppleArtistPhotos.snapshot(),
                                 affinity = built.affinity,
                                 recent = built.recent,
+                                affinityUpdatedAtMs = built.affinityUpdatedAtMs,
                             ),
                         ),
                     )
@@ -2054,6 +2071,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 // familiar names rotating behind fresher ones.
                 affinity = stored?.affinity.orEmpty(),
                 recent = stored?.recent.orEmpty(),
+                previousAffinityUpdatedAtMs = stored?.affinityUpdatedAtMs ?: 0L,
             )
         } catch (e: CancellationException) {
             throw e
@@ -2074,6 +2092,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             artistPlays = month.artists.mapNotNull { entry ->
                 entry.browseId?.let { it to entry.plays }
             }.toMap(),
+            hourHistogram = month.hourOfDay,
         )
     }
 
@@ -3792,6 +3811,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             _selectedChannelKey.value = profile.profileId
             _selectedChannelName.value = account.name
             _account.value = account
+            com.music.bitchord.data.recommend.RecommendationPrefetcher.current()?.clearAccountAndRewarm()
             _channels.value = emptyList()
             _signedIn.value = true
 

@@ -3,6 +3,8 @@ package com.music.bitchord.data.stats
 import com.music.bitchord.data.YtMusicRepository
 import com.music.bitchord.data.model.Song
 import com.music.bitchord.data.model.durationMillis
+import com.music.bitchord.data.recommend.PlaybackFeedbackStore
+import com.music.bitchord.data.recommend.RecommendationEngine
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -44,10 +46,29 @@ import kotlin.math.min
 object ListeningRecorder {
 
     private var currentId: String? = null
+    private var currentSong: Song? = null
     private var lastSampleAt: Long = 0L
     private var playedThisTrack: Long = 0L
+    private var lastDurationMs: Long = 0L
     private var playCounted = false
+    private var completeRecorded = false
     private var samplesSinceFlush = 0
+
+    /** Clock hook for deterministic unit tests; production uses wall-clock time. */
+    @Volatile
+    internal var nowProvider: () -> Long = { System.currentTimeMillis() }
+
+    internal fun resetForTest() {
+        currentId = null
+        currentSong = null
+        lastSampleAt = 0L
+        playedThisTrack = 0L
+        lastDurationMs = 0L
+        playCounted = false
+        completeRecorded = false
+        samplesSinceFlush = 0
+        nowProvider = { System.currentTimeMillis() }
+    }
 
     /**
      * One tick of the player's sampler.
@@ -58,29 +79,36 @@ object ListeningRecorder {
      */
     @Synchronized
     fun onSample(song: Song, durationMs: Long) {
-        val now = System.currentTimeMillis()
+        val now = nowProvider()
         if (song.videoId != currentId) {
-            // A new track anchors the clock and contributes nothing yet — see
-            // the class note on undercounting.
+            // Track switch (manual skip, auto-advance or crossfade): only this path
+            // can record an early/mid skip — pause/stop never do (Spec §3.2).
+            recordSkipForPreviousTrack(now)
             currentId = song.videoId
+            currentSong = song
             lastSampleAt = now
             playedThisTrack = 0L
+            lastDurationMs = durationMs
             playCounted = false
+            completeRecorded = false
             return
         }
         val step = (now - lastSampleAt).coerceIn(0L, MAX_STEP_MS)
         lastSampleAt = now
+        if (durationMs > 0L) lastDurationMs = durationMs
         if (step <= 0L) return
         playedThisTrack += step
 
         val length = durationMs.takeIf { it > 0 } ?: song.durationMillis()
-        val threshold = if (length > 0) {
-            min(length / 2, PLAY_CEILING_MS).coerceAtLeast(PLAY_FLOOR_MS)
-        } else {
-            PLAY_FLOOR_MS
-        }
+        val threshold = playThresholdMs(length)
         val counts = !playCounted && playedThisTrack >= threshold
         if (counts) playCounted = true
+
+        PlaybackFeedbackStore.current()?.recordPlayTime(song, step, now)
+        if (!completeRecorded && isCompletePlay(playedThisTrack, length, threshold)) {
+            completeRecorded = true
+            PlaybackFeedbackStore.current()?.recordComplete(song, playedThisTrack, now)
+        }
 
         ListeningStats.record(enriched(song), step, counts)
 
@@ -88,6 +116,35 @@ object ListeningRecorder {
             samplesSinceFlush = 0
             ListeningStats.flush()
         }
+    }
+
+    private fun recordSkipForPreviousTrack(nowMs: Long) {
+        val prevSong = currentSong ?: return
+        val played = playedThisTrack
+        if (played < RecommendationEngine.INSTANT_SKIP_MIN_MS) return // <1.5s instant pass / buffer / quality switch
+        if (completeRecorded) return
+        val length = lastDurationMs.takeIf { it > 0L } ?: prevSong.durationMillis()
+        val threshold = playThresholdMs(length)
+        if (played >= threshold) return
+        val store = PlaybackFeedbackStore.current() ?: return
+        if (played < RecommendationEngine.EARLY_SKIP_MAX_MS) {
+            store.recordEarlySkip(prevSong, played, nowMs)
+        } else {
+            store.recordMidSkip(prevSong, played, nowMs)
+        }
+    }
+
+    private fun playThresholdMs(lengthMs: Long): Long = if (lengthMs > 0L) {
+        min(lengthMs / 2, PLAY_CEILING_MS).coerceAtLeast(PLAY_FLOOR_MS)
+    } else {
+        PLAY_FLOOR_MS
+    }
+
+    private fun isCompletePlay(playedMs: Long, lengthMs: Long, thresholdMs: Long): Boolean {
+        if (playedMs >= thresholdMs) return true
+        if (lengthMs <= 0L) return false
+        val eightyPercent = minOf((lengthMs * 0.8).toLong(), COMPLETE_EIGHTY_CAP_MS)
+        return playedMs >= eightyPercent
     }
 
     /**
@@ -99,9 +156,13 @@ object ListeningRecorder {
      */
     @Synchronized
     fun onStopped() {
+        // Pause / stop / app kill: never counted as a skip.
         currentId = null
+        currentSong = null
         playedThisTrack = 0L
+        lastDurationMs = 0L
         playCounted = false
+        completeRecorded = false
         samplesSinceFlush = 0
         ListeningStats.flush()
     }
@@ -183,6 +244,9 @@ object ListeningRecorder {
 
     /** Past four minutes, half a track is more listening than anyone disputes. */
     private const val PLAY_CEILING_MS = 4 * 60 * 1000L
+
+    /** 80% completion cap: min(duration * 0.8, 180s) per Spec §3.2. */
+    private const val COMPLETE_EIGHTY_CAP_MS = 180_000L
 
     /** Six ticks — about half a minute of listening between disk writes. */
     private const val FLUSH_EVERY = 6
