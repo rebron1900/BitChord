@@ -68,8 +68,13 @@ object TopPicks {
     @Volatile
     var cachedQueueProvider: ((TopPick) -> List<Song>?)? = null
 
+    /** Captures caller context (e.g. account key + epoch) BEFORE a live generation starts. */
     @Volatile
-    var liveQueueListener: ((TopPick, List<Song>) -> Unit)? = null
+    var liveQueueContextProvider: (() -> Any?)? = null
+
+    /** Receives a completed live queue together with the context captured before it started. */
+    @Volatile
+    var liveQueueListener: ((TopPick, List<Song>, Any?) -> Unit)? = null
 
     @Volatile
     var feedbackProvider: (() -> FeedbackSnapshot)? = null
@@ -302,7 +307,10 @@ object TopPicks {
     }
 
     /** The queue a card starts. Never called for [TopPickKind.LATEST_RELEASE], which opens a page. */
-    suspend fun queue(pick: TopPick): Result<List<Song>> {
+    suspend fun queue(
+        pick: TopPick,
+        liveGenerator: suspend (TopPick) -> Result<List<Song>> = { queueLive(it) },
+    ): Result<List<Song>> {
         // SWR cache-first path: a hit returns in ~0ms without network. Discovery
         // always re-applies strict exclusions (heard/liked/seed artist) on top.
         val cachedProvider = cachedQueueProvider
@@ -318,10 +326,13 @@ object TopPicks {
         }
         // Discovery cache that was mostly depleted by new likes/plays falls back to a
         // fresh live queue; only use the small filtered remainder if live fails.
-        val live = queueLive(pick)
+        // Capture account/epoch BEFORE starting the live request: if the account
+        // switches while network is in flight, the listener must reject this result.
+        val liveContext = runCatching { liveQueueContextProvider?.invoke() }.getOrNull()
+        val live = liveGenerator(pick)
         val songs = live.getOrNull()
         if (!songs.isNullOrEmpty()) {
-            runCatching { liveQueueListener?.invoke(pick, songs) }
+            runCatching { liveQueueListener?.invoke(pick, songs, liveContext) }
             return live
         }
         if (partialCached != null) return Result.success(partialCached)

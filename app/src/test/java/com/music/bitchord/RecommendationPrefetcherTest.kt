@@ -1,7 +1,11 @@
 package com.music.bitchord
 
+import com.music.bitchord.data.TopPicks
 import com.music.bitchord.data.model.Song
+import com.music.bitchord.data.model.TopPick
+import com.music.bitchord.data.model.TopPickKind
 import com.music.bitchord.data.model.TopPickMood
+import com.music.bitchord.data.model.WatchTarget
 import com.music.bitchord.data.netease.NeteaseException
 import com.music.bitchord.data.netease.NeteaseRateLimitMonitor
 import com.music.bitchord.data.recommend.PlaybackFeedbackStore
@@ -21,6 +25,7 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
+import java.io.IOException
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.random.Random
 
@@ -407,6 +412,113 @@ class RecommendationPrefetcherTest {
         assertNotNull("retry after backoff/network recovery must trigger a new refill job", retryJob)
         retryJob!!.join()
         assertEquals(callsAtBackoff + 1, calls.get())
+        assertEquals("gen3-0", pf.getCachedQueue("personal")?.songs?.first()?.videoId)
+    }
+
+    @Test
+    fun topPicksLiveQueueCapturesTokenBeforeRequestAndRejectsLateOldAccountResult() = runBlocking {
+        val prevCached = TopPicks.cachedQueueProvider
+        val prevContext = TopPicks.liveQueueContextProvider
+        val prevListener = TopPicks.liveQueueListener
+        try {
+            var accountKey = "100:1"
+            val liveA = batch("liveA")
+            val liveB = batch("liveB")
+            val pf = newPrefetcher(
+                accountProvider = { accountKey },
+                generator = { _ -> error("prefetch generator must not run in live queue test") },
+            )
+            TopPicks.cachedQueueProvider = { pick -> pf.cachedQueueForPick(pick) }
+            TopPicks.liveQueueContextProvider = { pf.captureAccountToken() }
+            TopPicks.liveQueueListener = { pick, songs, token ->
+                pf.cacheLiveQueueForPick(pick, songs, token)
+            }
+
+            val pick = TopPick(
+                kind = TopPickKind.PERSONAL_STATION,
+                title = "Personal",
+                watch = WatchTarget(playlistId = "ncm-mix:supermix"),
+            )
+            val liveStarted = CompletableDeferred<Unit>()
+            val releaseLiveA = CompletableDeferred<Unit>()
+            val liveCallA = async(kotlinx.coroutines.Dispatchers.Default) {
+                TopPicks.queue(pick, liveGenerator = { _ ->
+                    liveStarted.complete(Unit)
+                    releaseLiveA.await() // slow network: account switches while suspended
+                    Result.success(liveA)
+                })
+            }
+
+            withTimeout(5_000) { liveStarted.await() }
+            // Do NOT call pf methods here: only change the account provider value so
+            // cacheLiveQueueForPick itself is the first to observe the account change.
+            accountKey = "200:2"
+            releaseLiveA.complete(Unit)
+
+            val returnedA = withTimeout(5_000) { liveCallA.await() }.getOrThrow()
+            assertEquals("caller still receives the queue it requested", liveA.map { it.videoId }, returnedA.map { it.videoId })
+            pf.flushNow()
+            assertNull("B must never see A's late live queue in memory", pf.getCachedQueue(RecommendationPrefetcher.STATION_PERSONAL))
+            assertNull(pf.immediateQueueForSWR(RecommendationPrefetcher.STATION_PERSONAL))
+            assertTrue(cacheFile().isFile)
+            assertFalse("disk cache must not contain A's late live tracks under B", cacheFile().readText().contains("liveA-0"))
+            val reloadedB = newPrefetcher(accountProvider = { "200:2" }, generator = { _ -> emptyList<Song>() to emptyMap() })
+            assertNull(reloadedB.getCachedQueue(RecommendationPrefetcher.STATION_PERSONAL))
+
+            // Same-account live generation still populates both memory and disk cache.
+            val returnedB = TopPicks.queue(pick, liveGenerator = { _ -> Result.success(liveB) }).getOrThrow()
+            assertEquals(liveB.map { it.videoId }, returnedB.map { it.videoId })
+            assertEquals(liveB.map { it.videoId }, pf.immediateQueueForSWR(RecommendationPrefetcher.STATION_PERSONAL)?.map { it.videoId })
+            pf.flushNow()
+            assertTrue(cacheFile().readText().contains("liveB-0"))
+            val reloadedAfterB = newPrefetcher(accountProvider = { "200:2" }, generator = { _ -> emptyList<Song>() to emptyMap() })
+            assertEquals(liveB.map { it.videoId }, reloadedAfterB.getCachedQueue(RecommendationPrefetcher.STATION_PERSONAL)?.songs?.map { it.videoId })
+
+            // Missing/foreign token is rejected rather than falling back to current account.
+            pf.cacheLiveQueueForPick(pick, liveA, null)
+            assertEquals(liveB.map { it.videoId }, pf.getCachedQueue(RecommendationPrefetcher.STATION_PERSONAL)?.songs?.map { it.videoId })
+        } finally {
+            TopPicks.cachedQueueProvider = prevCached
+            TopPicks.liveQueueContextProvider = prevContext
+            TopPicks.liveQueueListener = prevListener
+        }
+    }
+
+    @Test
+    fun consumptionRefillNonRateLimitFailureCoolsDownFiveMinutesBeforeRetry() = runBlocking {
+        val calls = AtomicInteger(0)
+        var failNormal = false
+        val pf = newPrefetcher(generator = { _ ->
+            val n = calls.incrementAndGet()
+            if (failNormal) throw IOException("network timeout")
+            batch("gen$n") to emptyMap()
+        })
+        assertTrue(pf.refreshSlot("personal", force = true))
+        assertEquals(1, calls.get())
+        nowMs += 20L * 60L * 1000L // past 10min grace window
+
+        failNormal = true
+        val failedJob = pf.onConsumptionProgress("personal", 0.65f)
+        assertNotNull(failedJob)
+        failedJob!!.join()
+        assertEquals(2, calls.get())
+        assertFalse("plain IOException must not trigger 30min rate-limit backoff", pf.isInRateLimitBackoff())
+        assertEquals("gen1-0", pf.getCachedQueue("personal")?.songs?.first()?.videoId)
+
+        // Ticks inside 5min cooldown are suppressed (and do not push cooldown forward).
+        nowMs += 60_000L // +1min since failure
+        assertNull(pf.onConsumptionProgress("personal", 0.70f))
+        nowMs += 3L * 60L * 1000L + 50_000L // +4m50s since failure
+        assertNull(pf.onConsumptionProgress("personal", 0.80f))
+        assertEquals("no refill retries during 5min failure cooldown", 2, calls.get())
+
+        // After 5min cooldown expires, retry runs and succeeds.
+        nowMs += 20_000L // +5m10s since failure
+        failNormal = false
+        val retryJob = pf.onConsumptionProgress("personal", 0.85f)
+        assertNotNull("refill must retry once 5min failure cooldown expires", retryJob)
+        retryJob!!.join()
+        assertEquals(3, calls.get())
         assertEquals("gen3-0", pf.getCachedQueue("personal")?.songs?.first()?.videoId)
     }
 

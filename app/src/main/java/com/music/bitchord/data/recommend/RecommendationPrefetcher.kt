@@ -60,6 +60,8 @@ class RecommendationPrefetcher internal constructor(
     private val rateLimitSignalProvider: () -> Long = { NeteaseRepository.rateLimitSignalCount() },
 ) {
 
+    data class AccountToken(val accountKey: String, val epoch: Long)
+
     sealed interface CacheLookup {
         data class Fresh(val entry: CachedQueue) : CacheLookup
         data class Stale(val entry: CachedQueue) : CacheLookup
@@ -182,6 +184,7 @@ class RecommendationPrefetcher internal constructor(
     private val slotMutexes = ConcurrentHashMap<String, Mutex>()
     private val revalidatingJobs = ConcurrentHashMap<String, Job>()
     private val consumptionRefillInFlight = java.util.Collections.synchronizedSet(HashSet<String>())
+    private val consumptionRefillFailedAtMs = ConcurrentHashMap<String, Long>()
 
     private var feedbackPlaySignals = 0
     private var feedbackLikeSignals = 0
@@ -252,6 +255,7 @@ class RecommendationPrefetcher internal constructor(
         startupJob?.cancel()
         startupJob = null
         consumptionRefillInFlight.clear()
+        consumptionRefillFailedAtMs.clear()
     }
 
     fun clearAccountAndRewarm() {
@@ -332,9 +336,9 @@ class RecommendationPrefetcher internal constructor(
         }
         if (stationKey == STATION_DISCOVERY && songs.size < MIN_DISCOVERY_SWR_QUEUE) {
             // Cache was heavily depleted by new plays/likes since pre-generation:
-            // do not treat as a valid SWR hit — refill in background and let caller
-            // fall back to a fresh live Discovery queue.
-            if (res is CacheLookup.Fresh) triggerRevalidate(stationKey)
+            // do not treat as a valid SWR hit. Caller falls back to a fresh live
+            // Discovery queue (which refills cache), so do NOT also trigger a
+            // concurrent background regeneration here.
             return null
         }
         recordExposure(songs)
@@ -388,16 +392,20 @@ class RecommendationPrefetcher internal constructor(
         return immediateQueueForSWR(key)
     }
 
-    /** Hook used by `TopPicks.liveQueueListener` after an uncached live generation. */
-    fun cacheLiveQueueForPick(pick: TopPick, songs: List<Song>) {
-        if (songs.isEmpty()) return
+    /** Captures account + epoch snapshot before starting a live queue request. */
+    fun captureAccountToken(): AccountToken {
         ensureAccountCurrent()
-        val requestAccountKey = currentAccountKey
-        val requestEpoch = epoch
+        return AccountToken(currentAccountKey, epoch)
+    }
+
+    /** Hook used by `TopPicks.liveQueueListener` after an uncached live generation. */
+    fun cacheLiveQueueForPick(pick: TopPick, songs: List<Song>, requestToken: Any?) {
+        if (songs.isEmpty() || requestToken !is AccountToken) return
+        ensureAccountCurrent()
         val key = stationKeyForPick(pick) ?: return
         val policy = policyFor(key)
         val queue = CachedQueue(
-            accountKey = requestAccountKey,
+            accountKey = requestToken.accountKey,
             stationKey = key,
             generatedAtMs = clock(),
             freshTtlMs = policy.freshTtlMs,
@@ -405,7 +413,7 @@ class RecommendationPrefetcher internal constructor(
             songs = songs.distinctBy { it.videoId },
             reasons = emptyMap(),
         )
-        putInMemoryAndPersistAsync(queue, requestAccountKey, requestEpoch)
+        putInMemoryAndPersistAsync(queue, requestToken.accountKey, requestToken.epoch)
     }
 
     private fun triggerRevalidate(stationKey: String) {
@@ -489,7 +497,10 @@ class RecommendationPrefetcher internal constructor(
                                 val stored = withContext(Dispatchers.IO) {
                                     storeQueueNow(queue, requestAccountKey, requestEpoch)
                                 }
-                                if (stored) recordExposure(queue.songs)
+                                if (stored) {
+                                    consumptionRefillFailedAtMs.remove(stationKey)
+                                    recordExposure(queue.songs)
+                                }
                                 stored
                             }
                         }
@@ -692,11 +703,24 @@ class RecommendationPrefetcher internal constructor(
         }
         // Do not trigger while still inside the 10-minute grace window.
         if (nowMs - entry.generatedAtMs < CONSUMPTION_MIN_AGE_MS) return null
+        if (isInRateLimitBackoff()) return null
+        // Non-rate-limit failures cool down for 5min so weak/offline networks do
+        // not rerun full multi-request generation on every 15s playback tick.
+        val failedAt = consumptionRefillFailedAtMs[stationKey]
+        if (failedAt != null && clock() - failedAt < CONSUMPTION_RETRY_COOLDOWN_MS) return null
+        val refillAccountKey = currentAccountKey
         // Single-flight guard without latching consumedRatio >= 0.6 on failure.
         if (!consumptionRefillInFlight.add(stationKey)) return null
         return scope.launch {
             try {
-                refreshSlot(stationKey, force = true)
+                val refreshed = refreshSlot(stationKey, force = true)
+                if (refreshed) {
+                    consumptionRefillFailedAtMs.remove(stationKey)
+                } else if (!isInRateLimitBackoff() && refillAccountKey == currentAccountKey) {
+                    consumptionRefillFailedAtMs[stationKey] = clock()
+                } else {
+                    consumptionRefillFailedAtMs.remove(stationKey)
+                }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } finally {
@@ -816,6 +840,7 @@ class RecommendationPrefetcher internal constructor(
 
         private const val STARTUP_AFTER_HOME_DELAY_MS = 1_500L
         const val RATE_LIMIT_BACKOFF_MS: Long = 30L * 60L * 1000L
+        const val CONSUMPTION_RETRY_COOLDOWN_MS: Long = 5L * 60L * 1000L
         private const val FEEDBACK_PLAY_THRESHOLD = 5
         private const val FEEDBACK_LIKE_THRESHOLD = 3
         private const val FEEDBACK_REFRESH_COOLDOWN_MS = 20L * 60L * 1000L
@@ -856,7 +881,10 @@ class RecommendationPrefetcher internal constructor(
                     NeteaseRepository.feedbackProvider = { feedbackStore.snapshot() }
                     TopPicks.feedbackProvider = { feedbackStore.snapshot() }
                     TopPicks.cachedQueueProvider = { pick -> instance.cachedQueueForPick(pick) }
-                    TopPicks.liveQueueListener = { pick, songs -> instance.cacheLiveQueueForPick(pick, songs) }
+                    TopPicks.liveQueueContextProvider = { instance.captureAccountToken() }
+                    TopPicks.liveQueueListener = { pick, songs, token ->
+                        instance.cacheLiveQueueForPick(pick, songs, token)
+                    }
                     feedbackStore.onEngagement = { isLike -> instance.onFeedbackEngagement(isLike) }
                     RecommendationPrewarmWorker.schedule(appContext)
                     instance
