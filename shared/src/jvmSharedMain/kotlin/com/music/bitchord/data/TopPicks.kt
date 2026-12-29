@@ -11,6 +11,9 @@ import com.music.bitchord.data.model.TopPick
 import com.music.bitchord.data.model.TopPickKind
 import com.music.bitchord.data.model.TopPickMood
 import com.music.bitchord.data.model.WatchTarget
+import com.music.bitchord.data.recommend.FeedbackSnapshot
+import com.music.bitchord.data.recommend.MoodBandit
+import com.music.bitchord.data.recommend.RecommendationEngine
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -55,11 +58,21 @@ object TopPicks {
      */
     private const val ARTIST_POOL = 10
 
-    /** How much of yesterday's affinity survives each build. */
-    private const val AFFINITY_DECAY = 0.6
-
     /** How heavily learned affinity tips the ranking over today's signals. */
     private const val AFFINITY_WEIGHT = 1.5
+
+    /** Legacy rows without a timestamp are treated as one day old. */
+    private const val LEGACY_AFFINITY_DELTA_MS: Long = 24L * 60L * 60L * 1000L
+
+    /** Injected on-device hooks (set by RecommendationPrefetcher in app; null on TV). */
+    @Volatile
+    var cachedQueueProvider: ((TopPick) -> List<Song>?)? = null
+
+    @Volatile
+    var liveQueueListener: ((TopPick, List<Song>) -> Unit)? = null
+
+    @Volatile
+    var feedbackProvider: (() -> FeedbackSnapshot)? = null
 
     /** Affinity is a taste profile, not a history: keep only the strongest names. */
     private const val AFFINITY_LIMIT = 200
@@ -91,6 +104,8 @@ object TopPicks {
          * played artist outweigh a merely recent one when the two disagree.
          */
         val artistPlays: Map<String, Int> = emptyMap(),
+        /** Local 24h listening distribution (`ListeningStats` hours[24]), if known. */
+        val hourHistogram: List<Long> = emptyList(),
     )
 
     /**
@@ -102,6 +117,7 @@ object TopPicks {
         val picks: List<TopPick>,
         val affinity: Map<String, Double> = emptyMap(),
         val recent: List<String> = emptyList(),
+        val affinityUpdatedAtMs: Long = 0L,
     )
 
     /**
@@ -121,23 +137,33 @@ object TopPicks {
         affinity: Map<String, Double> = emptyMap(),
         recent: List<String> = emptyList(),
         random: Random = Random.Default,
+        previousAffinityUpdatedAtMs: Long = 0L,
+        nowMs: Long = System.currentTimeMillis(),
     ): Build = coroutineScope {
         val historyAsync = async { YtMusicRepository.recentHistory().getOrNull().orEmpty() }
         val mixesAsync = async { findMixes(homeShelves) }
+        val feedback = runCatching { feedbackProvider?.invoke() }.getOrNull()
 
         val history = historyAsync.await()
         // Learn first, then rank against what was learned, so today's listening
         // moves the row even on a build where the history request came back
         // empty (signed out, or offline with only the local chart).
-        val learned = updateAffinity(affinity, history, local)
+        val learned = updateAffinity(
+            previous = affinity,
+            history = history,
+            local = local,
+            previousUpdatedAtMs = previousAffinityUpdatedAtMs,
+            nowMs = nowMs,
+            feedback = feedback,
+        )
         val recentArtists = recent.asSequence()
             .filter { it.startsWith(ARTIST_PREFIX) }
             .map { it.removePrefix(ARTIST_PREFIX) }
             .toSet()
-        val ranked = rankArtists(history, local.artists, learned)
+        val ranked = rankArtists(history, local.artists, learned, feedback)
         // Drawing from the whole pool, freshest-first, is the discovery half:
         // an artist on the last row sits behind every artist that wasn't.
-        val picked = selectArtists(ranked.take(ARTIST_POOL), ARTISTS, recentArtists, random)
+        val picked = selectArtists(ranked.take(ARTIST_POOL), ARTISTS, recentArtists, random, feedback)
         val pages = picked.map { artist ->
             async { YtMusicRepository.artistLanding(artist.browseId!!).getOrNull() }
         }.awaitAll()
@@ -166,7 +192,7 @@ object TopPicks {
         val rest = onePerArtist(
             cards = listOf(
                 personalStation(mixes, history, local),
-                moodPick(now, local, random),
+                moodPick(now, local, feedback, random),
                 artists.getOrNull(0)?.let { andSimilar(it, photos) },
                 artists.getOrNull(1)?.let { featured(it, photos) },
                 mixes[Mix.NEW_RELEASE]?.let { mix ->
@@ -188,6 +214,7 @@ object TopPicks {
             picks = picks,
             affinity = learned,
             recent = recentAfter(picks, picked, recent),
+            affinityUpdatedAtMs = nowMs,
         )
     }
 
@@ -227,10 +254,25 @@ object TopPicks {
         count: Int,
         recent: Set<String>,
         random: Random = Random.Default,
+        feedback: FeedbackSnapshot? = null,
     ): List<ArtistRef> {
         if (ranked.isEmpty() || count <= 0) return emptyList()
-        val fresh = ranked.filter { it.browseId !in recent }
-        val stale = ranked.filter { it.browseId in recent }
+        // When local feedback is present, Beta-Thompson Sampling reorders the pool
+        // so high-confidence artists lead while under-explored posteriors still get a turn.
+        val tsRanked = if (feedback != null && feedback.artists.isNotEmpty()) {
+            val signals = feedback.artists
+            ranked.map { ref ->
+                val sig = ref.browseId?.let { signals[it] }
+                val alpha = sig?.alpha?.coerceAtLeast(0.1) ?: 1.0
+                val beta = sig?.beta?.coerceAtLeast(0.1) ?: 1.0
+                val prior = 1.0 - (ranked.indexOf(ref).toDouble() / ranked.size.coerceAtLeast(1)) * 0.5
+                ref to (prior * (0.3 + RecommendationEngine.sampleBeta(alpha, beta, random)))
+            }.sortedByDescending { it.second }.map { it.first }
+        } else {
+            ranked
+        }
+        val fresh = tsRanked.filter { it.browseId !in recent }
+        val stale = tsRanked.filter { it.browseId in recent }
         val picked = weightedSample(fresh, count, random).toMutableList()
         if (picked.size < count) {
             picked += weightedSample(stale, count - picked.size, random)
@@ -261,6 +303,36 @@ object TopPicks {
 
     /** The queue a card starts. Never called for [TopPickKind.LATEST_RELEASE], which opens a page. */
     suspend fun queue(pick: TopPick): Result<List<Song>> {
+        // SWR cache-first path: a hit returns in ~0ms without network. Discovery
+        // always re-applies strict exclusions (heard/liked/seed artist) on top.
+        val cachedProvider = cachedQueueProvider
+        if (cachedProvider != null) {
+            val cached = runCatching { cachedProvider.invoke(pick) }.getOrNull()
+            if (!cached.isNullOrEmpty()) {
+                val usable = filterCachedQueue(pick, cached)
+                if (usable.isNotEmpty()) return Result.success(usable)
+            }
+        }
+        val live = queueLive(pick)
+        val songs = live.getOrNull()
+        if (!songs.isNullOrEmpty()) {
+            runCatching { liveQueueListener?.invoke(pick, songs) }
+        }
+        return live
+    }
+
+    private fun filterCachedQueue(pick: TopPick, songs: List<Song>): List<Song> {
+        if (pick.kind != TopPickKind.DISCOVERY_STATION) return songs
+        val likedOverrides = LikeState.overrides.value.filterValues { it == LikeStatus.LIKE }.keys
+        val heard = pick.exclude.toSet() + likedOverrides
+        val seedArtist = pick.artistName?.takeIf { it.isNotBlank() }?.lowercase(Locale.ROOT)
+        return songs.filter { song ->
+            song.videoId !in heard &&
+                (seedArtist == null || !song.artist.lowercase(Locale.ROOT).contains(seedArtist))
+        }
+    }
+
+    private suspend fun queueLive(pick: TopPick): Result<List<Song>> {
         if (pick.kind == TopPickKind.MOOD) return moodQueue(pick)
         val target = pick.watch ?: return Result.failure(IllegalStateException("no queue behind ${pick.kind}"))
         if (pick.kind == TopPickKind.PERSONAL_STATION || pick.kind == TopPickKind.DISCOVERY_STATION) {
@@ -496,10 +568,10 @@ object TopPicks {
         return TopPick(kind = TopPickKind.PERSONAL_STATION, watch = watch)
     }
 
-    private fun moodPick(now: LocalDateTime, local: LocalTaste, random: Random = Random.Default): TopPick =
+    private fun moodPick(now: LocalDateTime, local: LocalTaste, feedback: FeedbackSnapshot?, random: Random = Random.Default): TopPick =
         TopPick(
             kind = TopPickKind.MOOD,
-            mood = moodFor(now, random),
+            mood = moodFor(now, local.hourHistogram, feedback?.moodBandits.orEmpty(), random),
             hints = (local.genres.map { it.lowercase(Locale.ROOT) } + regionHints()).distinct(),
         )
 
@@ -569,14 +641,20 @@ object TopPicks {
         history: List<Song>,
         local: List<ArtistRef>,
         affinity: Map<String, Double> = emptyMap(),
+        feedback: FeedbackSnapshot? = null,
     ): List<ArtistRef> {
         val scores = LinkedHashMap<String, Pair<String, Double>>()
+        fun signalMultiplier(id: String): Double {
+            val sig = feedback?.artists?.get(id) ?: return 1.0
+            val mean = sig.alpha.coerceAtLeast(0.05) / (sig.alpha + sig.beta).coerceAtLeast(0.1)
+            return (0.35 + 1.5 * mean).coerceIn(0.4, 2.0)
+        }
         fun credit(id: String?, name: String, weight: Double) {
             if (!isArtistBrowseId(id) || name.isBlank()) return
             if (name.equals("Various Artists", ignoreCase = true)) return
             val key = id!!
             val (_, score) = scores[key] ?: (name to 0.0)
-            scores[key] = name to score + weight
+            scores[key] = name to score + weight * signalMultiplier(key)
         }
         // The account's history is the strongest signal: every row counts
         // once, with a little extra the more recent it is.
@@ -621,10 +699,19 @@ object TopPicks {
         previous: Map<String, Double>,
         history: List<Song>,
         local: LocalTaste,
+        previousUpdatedAtMs: Long = 0L,
+        nowMs: Long = System.currentTimeMillis(),
+        feedback: FeedbackSnapshot? = null,
     ): Map<String, Double> {
         val next = LinkedHashMap<String, Double>()
+        val deltaMs = if (previousUpdatedAtMs > 0L) (nowMs - previousUpdatedAtMs).coerceAtLeast(0L) else LEGACY_AFFINITY_DELTA_MS
+        val decay = RecommendationEngine.halfLifeWeight(deltaMs, RecommendationEngine.LONG_HALF_LIFE_MS)
         previous.forEach { (id, score) ->
-            if (isArtistBrowseId(id) && score > 0.0) next[id] = score * AFFINITY_DECAY
+            if (isArtistBrowseId(id) && score > 0.0) {
+                val sig = feedback?.artists?.get(id)
+                val damp = if (sig != null && sig.earlySkips > sig.completes * 1.5 && sig.earlySkips >= 3) 0.85 else 1.0
+                next[id] = score * decay * damp
+            }
         }
         history.forEachIndexed { index, song ->
             val id = song.artists.firstOrNull { it.browseId != null }?.browseId
@@ -720,17 +807,22 @@ object TopPicks {
      * Top Picks — the activities live in Find Your Mood's Show all.
      */
     fun moodFor(now: LocalDateTime, random: Random = Random.Default): TopPickMood {
-        val suited = when (now.hour) {
-            in 5..8 -> listOf(TopPickMood.ENERGY, TopPickMood.FEEL_GOOD, TopPickMood.FOCUS)
-            in 9..11 -> listOf(TopPickMood.FOCUS, TopPickMood.FEEL_GOOD, TopPickMood.ENERGY)
-            in 12..16 -> listOf(TopPickMood.FEEL_GOOD, TopPickMood.FOCUS, TopPickMood.ENERGY, TopPickMood.RELAX)
-            in 17..19 -> listOf(TopPickMood.ENERGY, TopPickMood.FEEL_GOOD, TopPickMood.RELAX)
-            in 20..22 -> listOf(TopPickMood.LOVE, TopPickMood.RELAX, TopPickMood.HEARTBREAK, TopPickMood.FEEL_GOOD)
-            else -> listOf(TopPickMood.RELAX, TopPickMood.FEELING_BLUE, TopPickMood.HEARTBREAK, TopPickMood.LOVE)
-        }
+        val suited = RecommendationEngine.suitedMoodsForHour(now.hour)
         return if (random.nextFloat() < 0.7f) suited.random(random)
         else TopPickMood.entries.filter { it.isCoreMood }.random(random)
     }
+
+    /**
+     * v2 mood pick: time-of-day prior + local 24h listening histogram + Beta
+     * bandit posteriors (BaRT-style explore/exploit balance).
+     */
+    fun moodFor(
+        now: LocalDateTime,
+        hourHistogram: List<Long>,
+        moodBandits: Map<String, MoodBandit> = emptyMap(),
+        random: Random = Random.Default,
+        nowMs: Long = System.currentTimeMillis(),
+    ): TopPickMood = RecommendationEngine.moodFor(now, hourHistogram, moodBandits, random, nowMs)
 
     /**
      * A mood's queue: the mood's own playlists, played as they are and
@@ -857,6 +949,8 @@ object TopPicks {
         val affinity: Map<String, Double> = emptyMap(),
         /** Artists and picks the last rows carried, so the next one rotates — see [recentAfter]. */
         val recent: List<String> = emptyList(),
+        /** Wall-clock ms of the last affinity update for true half-life decay. */
+        val affinityUpdatedAtMs: Long = 0L,
     )
 
     private val json = Json { ignoreUnknownKeys = true }

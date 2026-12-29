@@ -120,16 +120,51 @@ class TopPicksTest {
             artists = listOf(ArtistRef("Local", "UC_local"), ArtistRef("Small", "UC_small")),
             artistPlays = mapOf("UC_local" to 20, "UC_small" to 1),
         )
+        val nowMs = 1_800_000_000_000L
         val next = TopPicks.updateAffinity(
             previous = mapOf("UC_old" to 10.0),
             history = listOf(song("played", ArtistRef("Played", "UC_played"))),
             local = local,
+            previousUpdatedAtMs = nowMs - 30L * 24L * 60L * 60L * 1000L,
+            nowMs = nowMs,
         )
-        // Yesterday decays but survives a build where the artist isn't heard.
-        assertEquals(6.0, next.getValue("UC_old"), 0.001)
+        // One full 30-day half-life decays yesterday's 10.0 to 5.0 (not a per-build 0.6).
+        assertEquals(5.0, next.getValue("UC_old"), 0.001)
         // Today's history and chart both add.
         assertTrue(next.getValue("UC_played") >= 1.0)
         assertTrue(next.getValue("UC_local") > next.getValue("UC_small"))
+    }
+
+    @Test
+    fun affinityUsesRealElapsedHalfLifeInsteadOfFixedPerBuildDecay() {
+        val nowMs = 1_800_000_000_000L
+        val dayMs = 24L * 60L * 60L * 1000L
+        // Two builds 1 minute apart barely decay each other (never 0.6 * 0.6 = 0.36).
+        val first = TopPicks.updateAffinity(
+            previous = mapOf("UC_keep" to 10.0),
+            history = emptyList(),
+            local = TopPicks.LocalTaste(),
+            previousUpdatedAtMs = nowMs - 60_000L,
+            nowMs = nowMs,
+        )
+        val second = TopPicks.updateAffinity(
+            previous = first,
+            history = emptyList(),
+            local = TopPicks.LocalTaste(),
+            previousUpdatedAtMs = nowMs,
+            nowMs = nowMs + 60_000L,
+        )
+        assertTrue(second.getValue("UC_keep") > 9.99, "two builds a minute apart must not wipe affinity: $second")
+
+        // Three elapsed days with the 30-day half-life decays by 2^(-3/30).
+        val threeDays = TopPicks.updateAffinity(
+            previous = mapOf("UC_keep" to 10.0),
+            history = emptyList(),
+            local = TopPicks.LocalTaste(),
+            previousUpdatedAtMs = nowMs - 3L * dayMs,
+            nowMs = nowMs,
+        )
+        assertEquals(10.0 * Math.pow(2.0, -0.1), threeDays.getValue("UC_keep"), 0.001)
     }
 
     @Test
@@ -183,6 +218,7 @@ class TopPicksTest {
         )
         assertEquals(listOf("ncmart:202", "ncmart:101", "UC_yt"), ranked.map { it.browseId })
 
+        val nowMs = 1_800_000_000_000L
         val nextAffinity = TopPicks.updateAffinity(
             previous = mapOf("ncmart:old" to 10.0),
             history = listOf(song("t5", ArtistRef("Played", "ncmart:303"))),
@@ -190,8 +226,10 @@ class TopPicksTest {
                 artists = listOf(ArtistRef("Local", "ncmart:404")),
                 artistPlays = mapOf("ncmart:404" to 15),
             ),
+            previousUpdatedAtMs = nowMs - 30L * 24L * 60L * 60L * 1000L,
+            nowMs = nowMs,
         )
-        assertEquals(6.0, nextAffinity.getValue("ncmart:old"), 0.001)
+        assertEquals(5.0, nextAffinity.getValue("ncmart:old"), 0.001)
         assertTrue(nextAffinity.getValue("ncmart:303") >= 1.0)
         assertTrue(nextAffinity.getValue("ncmart:404") > 0.0)
 

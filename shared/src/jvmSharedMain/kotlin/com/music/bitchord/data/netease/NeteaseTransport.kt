@@ -173,6 +173,7 @@ class NeteaseTransport(
         log("NetEase $path HTTP ${response.code}")
         sessions.check(expected)
         if (response.code !in 200..299) {
+            if (response.code in RATE_LIMIT_CODES) NeteaseRateLimitMonitor.record()
             throw NeteaseException(
                 "NetEase HTTP ${response.code}",
                 response.code,
@@ -208,6 +209,7 @@ class NeteaseTransport(
         }
         val businessCode = (raw["code"] as? JsonPrimitive)?.intOrNull
         if (businessCode != null && businessCode != 200) {
+            if (businessCode in RATE_LIMIT_CODES) NeteaseRateLimitMonitor.record()
             log("NetEase $path business code $businessCode (HTTP ${response.code})")
         }
         val changed = response.headers.values("Set-Cookie").mapNotNull { value -> Cookie.parse(url, value) }
@@ -231,6 +233,7 @@ class NeteaseTransport(
     }
 
     companion object {
+        private val RATE_LIMIT_CODES = setOf(405, 406, 429)
         internal const val MAX_JSON_BYTES = 16 * 1024 * 1024
         private fun oversized() = NeteaseException(
             "NetEase response exceeds 16 MB", kind = NeteaseException.Kind.PARSE,

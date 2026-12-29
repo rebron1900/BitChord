@@ -29,6 +29,12 @@ import com.music.bitchord.data.model.TopPickMood
 import com.music.bitchord.data.model.SubscriptionState
 import com.music.bitchord.data.model.UserPlaylist
 import com.music.bitchord.data.model.WatchTarget
+import com.music.bitchord.data.recommend.FeedbackSnapshot
+import com.music.bitchord.data.recommend.RankCandidate
+import com.music.bitchord.data.recommend.RecommendationEngine
+import com.music.bitchord.data.recommend.ScoredCandidate
+import com.music.bitchord.data.recommend.StationMode
+import com.music.bitchord.data.recommend.TasteSets
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -50,6 +56,8 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.longOrNull
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.random.Random
 
 /**
  * NetEase Cloud Music catalogue adapter for BitChord's existing model contract.
@@ -94,8 +102,39 @@ object NeteaseRepository {
     } catch (cancelled: CancellationException) {
         throw cancelled
     } catch (failure: Throwable) {
+        noteRateLimitFailure(failure)
         Result.failure(failure)
     }
+
+    private val rateLimitSignalCounter = AtomicLong(0L)
+
+    private fun noteRateLimitFailure(failure: Throwable) {
+        if (isRateLimitFailure(failure)) rateLimitSignalCounter.incrementAndGet()
+    }
+
+    /** Monotonic count of 405/406/429 (or RATE_LIMITED kind) failures seen by this repository. */
+    fun rateLimitSignalCount(): Long = rateLimitSignalCounter.get() + NeteaseRateLimitMonitor.count()
+
+    /** True when [failure] or its cause chain is a NetEase rate-limit rejection. */
+    fun isRateLimitFailure(failure: Throwable?): Boolean {
+        var cur = failure
+        var depth = 0
+        while (cur != null && depth < 8) {
+            if (cur is NeteaseException && (cur.kind == NeteaseException.Kind.RATE_LIMITED || cur.code in setOf(405, 406, 429))) {
+                return true
+            }
+            cur = cur.cause
+            depth++
+        }
+        return false
+    }
+
+    /** Injected on-device feedback snapshot provider (set by app layer; null in tests/TV). */
+    @Volatile
+    var feedbackProvider: (() -> FeedbackSnapshot)? = null
+
+    private fun currentFeedbackSnapshot(): FeedbackSnapshot =
+        runCatching { feedbackProvider?.invoke() }.getOrNull() ?: FeedbackSnapshot()
 
     private val gateway: NeteaseGateway get() = NeteaseService.gateway()
 
@@ -537,7 +576,12 @@ object NeteaseRepository {
         val charts = if (base.size + recent.size < 10) runCatching { topChartSongs(30) }.getOrDefault(emptyList()) else emptyList()
         val candidates = (base + recent + charts).distinctBy { it.videoId }
             .filterNot { it.videoId in excludeClientIds }
-        return candidates.take(30)
+        return NeteaseRecommendations.rankQuickPicks(
+            candidates = candidates,
+            feedback = currentFeedbackSnapshot(),
+            nowMs = System.currentTimeMillis(),
+            limit = 30,
+        )
     }
 
     suspend fun moodAndGenres(): List<MoodGenreSection> {
@@ -603,6 +647,7 @@ object NeteaseRepository {
         query: NeteaseMoodQuery,
         client: NeteaseGateway = NeteaseService.gateway(),
         nowMs: Long = System.currentTimeMillis(),
+        forceRefresh: Boolean = false,
     ): List<HomeShelf> = coroutineScope {
         client.sessions.ready.await()
         val state = client.sessions.state.value
@@ -610,9 +655,11 @@ object NeteaseRepository {
         val revision = state.revision
         syncCacheAccount(uid, revision)
         val cacheKey = "${uid ?: "anon"}:${query.mood}"
-        moodQueueCache[cacheKey]?.takeIf {
-            it.uid == uid && it.revision == revision && nowMs - it.atMs < MOOD_QUEUE_CACHE_TTL_MS
-        }?.let { return@coroutineScope it.shelves }
+        if (!forceRefresh) {
+            moodQueueCache[cacheKey]?.takeIf {
+                it.uid == uid && it.revision == revision && nowMs - it.atMs < MOOD_QUEUE_CACHE_TTL_MS
+            }?.let { return@coroutineScope it.shelves }
+        }
 
         val styleJob = async {
             val styleRaw = cachedStyleList(client, nowMs)
@@ -679,10 +726,13 @@ object NeteaseRepository {
             }
         }.awaitAll().filterNotNull()
 
+        val moodFeedback = currentFeedbackSnapshot()
         val rankedPlaylists = NeteaseRecommendations.rankMoodPlaylists(
             candidates = fetchedPlaylists,
             profile = profile,
             moodTagNames = query.tagNames,
+            feedback = moodFeedback,
+            nowMs = nowMs,
         )
         val personalSongs = (liked + daily).distinctBy { it.videoId }
         val assembled = NeteaseRecommendations.assembleMoodQueue(
@@ -692,6 +742,8 @@ object NeteaseRepository {
             profile = profile,
             maxPerArtist = 2,
             limit = MOOD_QUEUE_LIMIT,
+            feedback = moodFeedback,
+            nowMs = nowMs,
         )
         if (assembled.isEmpty()) return@coroutineScope emptyList<HomeShelf>()
 
@@ -1136,7 +1188,13 @@ object NeteaseRepository {
     internal suspend fun personalMix(
         client: NeteaseGateway = NeteaseService.gateway(),
         nowMs: Long = System.currentTimeMillis(),
-    ): List<Song> = coroutineScope {
+    ): List<Song> = personalMixScored(client, nowMs).map { it.song }
+
+    private suspend fun personalMixScored(
+        client: NeteaseGateway,
+        nowMs: Long,
+        random: Random = Random.Default,
+    ): List<ScoredCandidate> = coroutineScope {
         val taste = loadTasteSnapshot(client, nowMs)
         val daily: List<Song>
         val forYou: List<Song>
@@ -1157,20 +1215,58 @@ object NeteaseRepository {
             recent = emptyList<Song>()
         }
 
-        val assembled = NeteaseRecommendations.assemblePersonalMixQueue(
+        // Seed-similarity expansion feeds the FOR_YOU_AND_SIMI bucket beyond raw FM.
+        val simiSeeds = (forYou.take(2).ifEmpty { recent.take(2) } + liked.take(1)).distinctBy { it.videoId }.take(2)
+        val simiPairs = simiSeeds.map { seed ->
+            async {
+                val songs = runCatchingCancellable {
+                    withTimeoutOrNull(MOOD_DETAIL_TIMEOUT_MS) {
+                        NeteaseParsing.parseSongList(client.simiSong(seed.videoId, 12))
+                    }
+                }.getOrNull().orEmpty()
+                seed.videoId to songs
+            }
+        }.awaitAll()
+        val simiAndRadio = ArrayList<Song>()
+        val simiSourcesById = HashMap<String, MutableSet<String>>()
+        for ((seedId, songs) in simiPairs) {
+            for (s in songs) {
+                simiAndRadio += s
+                simiSourcesById.getOrPut(s.videoId) { HashSet() }.add("simi:$seedId")
+            }
+        }
+
+        val feedback = currentFeedbackSnapshot()
+        val explorePool = (forYou.drop(8) + simiAndRadio.drop(15)).distinctBy { it.videoId }
+        val scored = NeteaseRecommendations.assemblePersonalMixScored(
             daily = daily,
             forYou = forYou,
             liked = liked,
             recent = recent,
+            simiAndRadio = simiAndRadio.distinctBy { it.videoId },
+            exploreSongs = explorePool,
+            feedback = feedback,
+            nowMs = nowMs,
+            random = random,
+            simiSourcesById = simiSourcesById,
         )
-        if (assembled.isNotEmpty()) return@coroutineScope assembled
-        publicNewSongs(30, client).ifEmpty { topChartSongs(30, client) }
+        if (scored.isNotEmpty()) return@coroutineScope scored
+        val fallback = publicNewSongs(30, client).ifEmpty { topChartSongs(30, client) }
+        fallback.map {
+            ScoredCandidate(song = it, score = 0.5, sources = setOf("chart"), reasonTag = "fallback")
+        }
     }
 
     internal suspend fun discoveryMix(
         client: NeteaseGateway = NeteaseService.gateway(),
         nowMs: Long = System.currentTimeMillis(),
-    ): List<Song> = coroutineScope {
+    ): List<Song> = discoveryMixScored(client, nowMs).map { it.song }
+
+    private suspend fun discoveryMixScored(
+        client: NeteaseGateway,
+        nowMs: Long,
+        random: Random = Random.Default,
+    ): List<ScoredCandidate> = coroutineScope {
         val taste = loadTasteSnapshot(client, nowMs)
         val loggedIn = taste != null
         val recent: List<Song>
@@ -1195,12 +1291,22 @@ object NeteaseRepository {
             forYou = dailyRaw?.let { songsOf(it.array("forYou")) }.orEmpty()
         }
 
+        val feedback = currentFeedbackSnapshot()
+        val tasteSets = taste?.profile?.toTasteSets() ?: TasteSets()
         val excluded = recent.mapTo(HashSet()) { it.videoId } + likedIdStrings
-        val seeds = (recent.take(30) + likedSample.shuffled().take(20))
-            .distinctBy { it.videoId }
-            .shuffled()
-            .take(4)
+        val seeds = RecommendationEngine.selectDiscoverySeeds(
+            liked = likedSample,
+            recent = recent.take(50),
+            snapshot = feedback,
+            nowMs = nowMs,
+            count = 4,
+            poolSize = 12,
+            taste = tasteSets,
+            random = random,
+        )
 
+        val sourceTags = ConcurrentHashMap<String, MutableSet<String>>()
+        val seedHitsBySong = ConcurrentHashMap<String, MutableSet<String>>()
         val expanded = seeds.map { seed ->
             async {
                 val simi = runCatchingCancellable {
@@ -1217,26 +1323,109 @@ object NeteaseRepository {
                 } else {
                     emptyList<Song>()
                 }
+                for (s in simi) {
+                    sourceTags.getOrPut(s.videoId) { ConcurrentHashMap.newKeySet() }.add("simi:${seed.videoId}")
+                    seedHitsBySong.getOrPut(s.videoId) { ConcurrentHashMap.newKeySet() }.add(seed.videoId)
+                }
+                for (s in seedRadio) {
+                    sourceTags.getOrPut(s.videoId) { ConcurrentHashMap.newKeySet() }.add("radio:${seed.videoId}")
+                    seedHitsBySong.getOrPut(s.videoId) { ConcurrentHashMap.newKeySet() }.add(seed.videoId)
+                }
                 simi + seedRadio
             }
         }.awaitAll().flatten()
 
+        for (song in forYou) sourceTags.getOrPut(song.videoId) { ConcurrentHashMap.newKeySet() }.add("forYou")
+        for (song in daily) sourceTags.getOrPut(song.videoId) { ConcurrentHashMap.newKeySet() }.add("daily")
+
         val candidates = expanded + forYou + daily
-        val filtered = NeteaseRecommendations.assembleDiscoveryQueue(
+        val filtered = NeteaseRecommendations.assembleDiscoveryScored(
             candidates = candidates,
             excludedIds = excluded,
+            feedback = feedback,
+            nowMs = nowMs,
+            random = random,
+            sourceTagsById = sourceTags,
+            seedHitsById = seedHitsBySong.mapValues { it.value.size },
+            seedsById = seedHitsBySong.mapValues { entry -> entry.value.map { "seed:$it" }.toSet() },
         )
         if (filtered.isNotEmpty()) return@coroutineScope filtered
-        // Last-resort fallback only when every candidate was empty/unavailable.
-        NeteaseRecommendations.assembleDiscoveryQueue(
-            candidates = publicNewSongs(40, client) + topChartSongs(40, client),
+        // Last-resort fallback never relaxes excludedIds (Spec §3.4 strict contract).
+        val fallbackSongs = (publicNewSongs(40, client) + topChartSongs(40, client))
+        NeteaseRecommendations.assembleDiscoveryScored(
+            candidates = fallbackSongs,
             excludedIds = excluded,
+            feedback = feedback,
+            nowMs = nowMs,
+            random = random,
+            sourceTagsById = fallbackSongs.associate { it.videoId to setOf("newRelease", "chart") },
         )
+    }
+
+    /** Output of a fresh on-device station generation, used by RecommendationPrefetcher. */
+    data class GeneratedStation(
+        val songs: List<Song>,
+        val reasons: Map<String, String> = emptyMap(),
+    )
+
+    /**
+     * Generates one of the pre-generation station slots by key (Spec §4.1):
+     * `personal`, `discovery`, `new_release`, `quick_picks`, `mood:<NAME>`.
+     * Always computes fresh queues from source APIs (bypassing mood shelf's 10-min
+     * in-memory cache) so callers own caching and TTL policy.
+     */
+    suspend fun generateStation(
+        stationKey: String,
+        client: NeteaseGateway = NeteaseService.gateway(),
+        random: Random = Random.Default,
+    ): GeneratedStation {
+        val nowMs = System.currentTimeMillis()
+        return when {
+            stationKey == "personal" -> {
+                val scored = personalMixScored(client, nowMs, random)
+                GeneratedStation(scored.map { it.song }, scored.associate { it.song.videoId to it.reasonTag })
+            }
+            stationKey == "discovery" -> {
+                val scored = discoveryMixScored(client, nowMs, random)
+                GeneratedStation(scored.map { it.song }, scored.associate { it.song.videoId to it.reasonTag })
+            }
+            stationKey == "new_release" -> {
+                val songs = newReleaseMix(client, nowMs, random)
+                GeneratedStation(songs, songs.associate { it.videoId to "new_release" })
+            }
+            stationKey == "quick_picks" -> {
+                val songs = quickPicks(emptySet())
+                GeneratedStation(songs, songs.associate { it.videoId to "quick_picks" })
+            }
+            stationKey.startsWith("mood:") -> {
+                val moodName = stationKey.removePrefix("mood:")
+                val mood = TopPickMood.entries.firstOrNull { it.name == moodName }
+                    ?: return GeneratedStation(emptyList())
+                val query = NeteaseMoodCatalog.queryForMood(mood.name)
+                    ?: return GeneratedStation(emptyList())
+                val shelves = moodShelves(query, client, nowMs, forceRefresh = true)
+                val songs = shelves.flatMap { shelf ->
+                    shelf.items.mapNotNull { item ->
+                        val id = item.videoId ?: return@mapNotNull null
+                        Song(
+                            videoId = id,
+                            title = item.title,
+                            artist = item.subtitle,
+                            thumbnailUrl = item.thumbnailUrl,
+                            durationText = item.durationText,
+                        )
+                    }
+                }.distinctBy { it.videoId }
+                GeneratedStation(songs, songs.associate { it.videoId to "mood_${mood.name.lowercase()}" })
+            }
+            else -> GeneratedStation(emptyList())
+        }
     }
 
     internal suspend fun newReleaseMix(
         client: NeteaseGateway = NeteaseService.gateway(),
         nowMs: Long = System.currentTimeMillis(),
+        random: Random = Random.Default,
     ): List<Song> = coroutineScope {
         val taste = loadTasteSnapshot(client, nowMs)
         val uid = taste?.uid
@@ -1317,6 +1506,9 @@ object NeteaseRepository {
             artistNewTracks = artistNewTracks,
             fallbackNewTracks = (daily + publicNew).distinctBy { it.videoId },
             preferredArtistKeys = preferredArtistKeys,
+            feedback = currentFeedbackSnapshot(),
+            nowMs = nowMs,
+            random = random,
         )
     }
 

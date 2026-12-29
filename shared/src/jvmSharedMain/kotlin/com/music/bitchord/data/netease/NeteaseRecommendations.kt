@@ -2,13 +2,23 @@ package com.music.bitchord.data.netease
 
 import com.music.bitchord.data.model.ShelfItem
 import com.music.bitchord.data.model.Song
+import com.music.bitchord.data.recommend.FeedbackSnapshot
+import com.music.bitchord.data.recommend.PersonalBucket
+import com.music.bitchord.data.recommend.RankCandidate
+import com.music.bitchord.data.recommend.RecommendationEngine
+import com.music.bitchord.data.recommend.ScoredCandidate
+import com.music.bitchord.data.recommend.StationMode
+import com.music.bitchord.data.recommend.TasteSets
 import java.util.Locale
 import kotlin.math.sqrt
 import kotlin.random.Random
 
 /**
  * Pure taste-matching, filtering and diversity helpers for NetEase recommendations
- * (Personal/Discovery/New Release mixes and Find Your Mood queues).
+ * (Personal/Discovery/New Release mixes, Quick Picks and Find Your Mood queues).
+ *
+ * Algorithm v2 delegates scoring, consensus, calibration, MMR spacing and fatigue
+ * to [RecommendationEngine]; legacy positional signatures stay intact.
  */
 internal object NeteaseRecommendations {
 
@@ -29,6 +39,15 @@ internal object NeteaseRecommendations {
                 likedArtistKeys.isEmpty() &&
                 recentArtistKeys.isEmpty() &&
                 dailyArtistKeys.isEmpty()
+
+        fun toTasteSets(): TasteSets = TasteSets(
+            likedSongIds = likedSongIds,
+            recentSongIds = recentSongIds,
+            dailySongIds = dailySongIds,
+            likedArtistKeys = likedArtistKeys,
+            recentArtistKeys = recentArtistKeys,
+            dailyArtistKeys = dailyArtistKeys,
+        )
     }
 
     data class MoodPlaylistCandidate(
@@ -37,34 +56,9 @@ internal object NeteaseRecommendations {
         val songs: List<Song>,
     )
 
-    fun artistKey(song: Song): String {
-        val id = song.artistId?.takeIf { it.isNotBlank() }
-            ?: song.artists.firstOrNull { !it.browseId.isNullOrBlank() }?.browseId
-        if (!id.isNullOrBlank()) return id
-        return song.artists.firstOrNull()?.name?.normalizeKey()
-            ?.takeIf { it.isNotEmpty() && !isGenericArtistName(it) }
-            ?: song.artist.split('/', ',', '、')
-                .map { it.normalizeKey() }
-                .firstOrNull { it.isNotEmpty() && !isGenericArtistName(it) }
-                .orEmpty()
-    }
+    fun artistKey(song: Song): String = RecommendationEngine.artistKey(song)
 
-    fun artistKeys(song: Song): Set<String> = buildSet {
-        song.artistId?.takeIf { it.isNotBlank() }?.let(::add)
-        song.artists.forEach { ref ->
-            ref.browseId?.takeIf { it.isNotBlank() }?.let(::add)
-            ref.name.normalizeKey().takeIf { it.isNotEmpty() && !isGenericArtistName(it) }?.let(::add)
-        }
-        if (song.artists.isEmpty() && song.artist.isNotBlank()) {
-            song.artist.split('/', ',', '、').forEach { part ->
-                part.normalizeKey().takeIf { it.isNotEmpty() && !isGenericArtistName(it) }?.let(::add)
-            }
-        }
-    }
-
-    private fun isGenericArtistName(normalized: String): Boolean = normalized == "various artists"
-
-    private fun String.normalizeKey(): String = trim().lowercase(Locale.ROOT)
+    fun artistKeys(song: Song): Set<String> = RecommendationEngine.artistKeys(song)
 
     fun buildTasteProfile(
         liked: List<Song>,
@@ -105,6 +99,8 @@ internal object NeteaseRecommendations {
         candidate: MoodPlaylistCandidate,
         profile: TasteProfile,
         moodTagNames: List<String>,
+        feedback: FeedbackSnapshot = FeedbackSnapshot(),
+        nowMs: Long = System.currentTimeMillis(),
     ): Double {
         val sample = candidate.songs.take(100)
         val norm = sqrt(sample.size.coerceAtLeast(10).toDouble())
@@ -131,26 +127,49 @@ internal object NeteaseRecommendations {
                     candidate.tags.any { it.contains(tag, ignoreCase = true) }
                 )
         } * 0.5
-        return tasteScore + moodScore
+        // v2: continuous artist affinity + penalty for playlists heavy in early-skipped artists.
+        val tasteSets = profile.toTasteSets()
+        val continuousAffinity = if (sample.isEmpty()) {
+            0.0
+        } else {
+            sample.map { song ->
+                RecommendationEngine.artistAffinityScore(artistKeys(song), feedback, nowMs, tasteSets)
+            }.average()
+        }
+        val skipHeavyRatio = if (sample.isEmpty()) {
+            0.0
+        } else {
+            sample.count { song ->
+                val keys = artistKeys(song)
+                val signal = feedback.tracks[song.videoId]
+                RecommendationEngine.isSkipSuppressed(signal, song.videoId in profile.likedSongIds, nowMs) ||
+                    keys.any { key ->
+                        val a = feedback.artists[key]
+                        a != null && a.earlySkips >= 2 && a.earlySkips > a.completes
+                    }
+            }.toDouble() / sample.size
+        }
+        return tasteScore + moodScore + continuousAffinity * 2.0 - skipHeavyRatio * 6.0
     }
 
     fun rankMoodPlaylists(
         candidates: List<MoodPlaylistCandidate>,
         profile: TasteProfile,
         moodTagNames: List<String>,
+        feedback: FeedbackSnapshot = FeedbackSnapshot(),
+        nowMs: Long = System.currentTimeMillis(),
     ): List<MoodPlaylistCandidate> =
         candidates
             .mapIndexed { index, candidate ->
-                Triple(candidate, scoreMoodPlaylist(candidate, profile, moodTagNames), index)
+                Triple(candidate, scoreMoodPlaylist(candidate, profile, moodTagNames, feedback, nowMs), index)
             }
             .sortedWith(compareByDescending<Triple<MoodPlaylistCandidate, Double, Int>> { it.second }.thenBy { it.third })
             .map { it.first }
 
     /**
-     * Assembles a Find Your Mood queue from taste-ranked mood playlists, a bounded
-     * slice of the listener's own liked/daily tracks sharing the mood playlists'
-     * artist circle, and style-tag songs as backfill — strictly deduplicated and
-     * capped per artist so no single artist dominates.
+     * v2 Find Your Mood queue: circle-aligned personal anchors capped at
+     * `min(maxPersonalAnchors, 12)` (Spec §3.3), then MMR diversity over mood
+     * playlist + style candidates with hard artist/album gaps and per-artist caps.
      */
     fun assembleMoodQueue(
         rankedPlaylists: List<MoodPlaylistCandidate>,
@@ -160,42 +179,116 @@ internal object NeteaseRecommendations {
         maxPerArtist: Int = 2,
         limit: Int = 60,
         maxPersonalAnchors: Int = 12,
+        feedback: FeedbackSnapshot = FeedbackSnapshot(),
+        nowMs: Long = System.currentTimeMillis(),
+        random: Random = Random.Default,
     ): List<Song> {
         val topPlaylists = rankedPlaylists.take(3)
         val circleArtists = topPlaylists
             .flatMap { it.songs }
             .flatMapTo(HashSet()) { artistKeys(it) }
-        val personalAnchors = if (!profile.isEmpty && circleArtists.isNotEmpty()) {
+        val anchorCap = maxPersonalAnchors.coerceAtLeast(0).coerceAtMost(12)
+        val personalAnchors = if (!profile.isEmpty && circleArtists.isNotEmpty() && anchorCap > 0) {
             capPerArtist(
                 songs = personalSongs.filter { song -> artistKeys(song).any { it in circleArtists } },
                 maxPerArtist = 1,
-                limit = maxPersonalAnchors,
+                limit = anchorCap,
             )
         } else {
             emptyList()
         }
-        val primarySongs = interleave(topPlaylists.map { it.songs })
-        val tailPlaylistSongs = rankedPlaylists.drop(3).flatMap { it.songs }
-        val orderedStyleSongs = if (!profile.isEmpty) {
-            val (familiar, other) = styleSongs.partition { song ->
-                artistKeys(song).any { it in profile.tasteArtistKeys }
+        val tasteSets = profile.toTasteSets()
+        val anchorIds = personalAnchors.mapTo(HashSet()) { it.videoId }
+        val anchorCandidates = personalAnchors.map { song ->
+            RankCandidate(song = song, sources = setOf("moodAnchor"), bucket = PersonalBucket.FAVORITES_REVISIT)
+        }
+        val anchorScored = anchorCandidates.map {
+            RecommendationEngine.toScoredCandidate(it, feedback, nowMs, StationMode.MOOD, tasteSets)
+        }
+        val selectedAnchors = RecommendationEngine.mmrRerank(
+            candidates = anchorScored.shuffled(random),
+            limit = personalAnchors.size,
+            lambda = RecommendationEngine.LAMBDA_MOOD,
+            maxPerArtist = maxPerArtist,
+            strictCap = false,
+        )
+
+        val anchorArtistCounts = selectedAnchors.groupingBy { artistKey(it.song) }.eachCount()
+        val nonAnchorBudget = (limit - selectedAnchors.size).coerceAtLeast(0)
+
+        val topLists = topPlaylists.map { pl ->
+            pl.songs.filter { it.videoId !in anchorIds }.map { song ->
+                RankCandidate(
+                    song = song,
+                    sources = setOf("moodPlaylist"),
+                    seeds = setOf("playlist:${pl.item.browseId ?: pl.item.title}"),
+                )
             }
+        }
+        val tailLists = rankedPlaylists.drop(3).map { pl ->
+            pl.songs.filter { it.videoId !in anchorIds }.map { song ->
+                RankCandidate(
+                    song = song,
+                    sources = setOf("moodPlaylist"),
+                    seeds = setOf("playlist:${pl.item.browseId ?: pl.item.title}"),
+                )
+            }
+        }
+        val orderedStyle = if (!profile.isEmpty) {
+            val (familiar, other) = styleSongs.partition { song -> artistKeys(song).any { it in profile.tasteArtistKeys } }
             familiar + other
         } else {
             styleSongs
+        }.filter { it.videoId !in anchorIds }
+            .map { RankCandidate(song = it, sources = setOf("style:mood"), bucket = PersonalBucket.EXPLORE) }
+
+        val combined = interleaveCandidates(topLists) + tailLists.flatten() + orderedStyle
+        val nonAnchorPool = combined
+            .distinctBy { it.song.videoId }
+            .filter { c ->
+                val key = artistKey(c.song)
+                key.isEmpty() || (anchorArtistCounts[key] ?: 0) < maxPerArtist.coerceAtLeast(1)
+            }
+            .map { RecommendationEngine.toScoredCandidate(it, feedback, nowMs, StationMode.MOOD, tasteSets) }
+
+        val strictNonAnchor = RecommendationEngine.mmrRerank(
+            candidates = nonAnchorPool,
+            limit = nonAnchorBudget,
+            lambda = RecommendationEngine.LAMBDA_MOOD,
+            artistGap = RecommendationEngine.ARTIST_GAP_DEFAULT,
+            albumGap = RecommendationEngine.ALBUM_GAP_DEFAULT,
+            maxPerArtist = maxPerArtist,
+            strictCap = true,
+        )
+        val nonAnchorPicked = if (strictNonAnchor.size >= minOf(nonAnchorBudget, 20) || strictNonAnchor.size >= nonAnchorPool.size) {
+            strictNonAnchor
+        } else {
+            RecommendationEngine.mmrRerank(
+                candidates = nonAnchorPool,
+                limit = nonAnchorBudget,
+                lambda = RecommendationEngine.LAMBDA_MOOD,
+                artistGap = 0,
+                albumGap = 0,
+                maxPerArtist = maxPerArtist * 2,
+                strictCap = true,
+            )
         }
-        val combined = personalAnchors + primarySongs + tailPlaylistSongs + orderedStyleSongs
-        val strict = capPerArtist(combined, maxPerArtist = maxPerArtist, limit = limit)
-        if (strict.size >= 20 || strict.size >= combined.distinctBy { it.videoId }.size) {
-            return strict
-        }
-        return capPerArtist(combined, maxPerArtist = maxPerArtist * 2, limit = limit)
+        val allSelected = selectedAnchors.map { it.copy(bucket = PersonalBucket.FAVORITES_REVISIT) } + nonAnchorPicked
+        return RecommendationEngine.mmrRerank(
+            candidates = allSelected,
+            limit = limit,
+            lambda = RecommendationEngine.LAMBDA_MOOD,
+            artistGap = RecommendationEngine.ARTIST_GAP_DEFAULT,
+            albumGap = RecommendationEngine.ALBUM_GAP_DEFAULT,
+            maxPerArtist = null,
+            strictCap = false,
+        ).map { it.song }
     }
 
-    private fun interleave(lists: List<List<Song>>): List<Song> {
+    private fun interleaveCandidates(lists: List<List<RankCandidate>>): List<RankCandidate> {
         if (lists.isEmpty()) return emptyList()
         val maxLen = lists.maxOf { it.size }
-        val out = ArrayList<Song>()
+        val out = ArrayList<RankCandidate>()
         for (i in 0 until maxLen) {
             for (list in lists) {
                 if (i < list.size) out += list[i]
@@ -212,30 +305,191 @@ internal object NeteaseRecommendations {
         maxPerArtist: Int = 3,
         limit: Int = 60,
         random: Random = Random.Default,
-    ): List<Song> {
-        val raw = daily.shuffled(random).take(25) +
-            forYou.shuffled(random).take(15) +
-            liked.shuffled(random).take(20) +
-            recent.shuffled(random).take(15)
-        return capPerArtist(raw.distinctBy { it.videoId }.shuffled(random), maxPerArtist = maxPerArtist, limit = limit)
-    }
+        simiAndRadio: List<Song> = emptyList(),
+        exploreSongs: List<Song> = emptyList(),
+        feedback: FeedbackSnapshot = FeedbackSnapshot(),
+        nowMs: Long = System.currentTimeMillis(),
+        simiSourcesById: Map<String, Set<String>> = emptyMap(),
+    ): List<Song> = assemblePersonalMixScored(
+        daily = daily,
+        forYou = forYou,
+        liked = liked,
+        recent = recent,
+        maxPerArtist = maxPerArtist,
+        limit = limit,
+        random = random,
+        simiAndRadio = simiAndRadio,
+        exploreSongs = exploreSongs,
+        feedback = feedback,
+        nowMs = nowMs,
+        simiSourcesById = simiSourcesById,
+    ).map { it.song }
 
     /**
-     * Strictly removes every song in [excludedIds] (listening history + liked tracks),
-     * deduplicates, limits per artist, and shuffles.
+     * Personal Station v2: 4 calibrated buckets (35/25/25/15) + elastic refill + MMR.
+     * FAVORITES_REVISIT only admits tracks cooled for >=3 days (or never played
+     * locally); tracks with strong early-skip suppression are excluded up front.
      */
+    fun assemblePersonalMixScored(
+        daily: List<Song>,
+        forYou: List<Song>,
+        liked: List<Song>,
+        recent: List<Song>,
+        maxPerArtist: Int = 3,
+        limit: Int = 60,
+        random: Random = Random.Default,
+        simiAndRadio: List<Song> = emptyList(),
+        exploreSongs: List<Song> = emptyList(),
+        feedback: FeedbackSnapshot = FeedbackSnapshot(),
+        nowMs: Long = System.currentTimeMillis(),
+        simiSourcesById: Map<String, Set<String>> = emptyMap(),
+    ): List<ScoredCandidate> {
+        val taste = buildTasteProfile(liked = liked, recent = recent, daily = daily + forYou).toTasteSets()
+        val byId = LinkedHashMap<String, RankCandidate>()
+
+        fun put(song: Song, sources: Set<String>, bucket: PersonalBucket) {
+            val existing = byId[song.videoId]
+            if (existing == null) {
+                byId[song.videoId] = RankCandidate(song = song, sources = sources, bucket = bucket)
+            } else {
+                byId[song.videoId] = existing.copy(sources = existing.sources + sources)
+            }
+        }
+
+        for (song in daily) {
+            if (!isSuppressed(song, feedback, nowMs)) put(song, setOf("daily"), PersonalBucket.DAILY)
+        }
+        for (song in forYou) {
+            if (!isSuppressed(song, feedback, nowMs)) put(song, setOf("forYou"), PersonalBucket.FOR_YOU_AND_SIMI)
+        }
+        for (song in simiAndRadio) {
+            if (!isSuppressed(song, feedback, nowMs)) {
+                put(song, simiSourcesById[song.videoId] ?: setOf("simi"), PersonalBucket.FOR_YOU_AND_SIMI)
+            }
+        }
+        val fallbackIds = HashSet<String>()
+        val fallbackCandidates = ArrayList<RankCandidate>()
+        for (song in liked) {
+            val signal = feedback.tracks[song.videoId]
+            val lastPlayed = signal?.lastPlayedAtMs ?: 0L
+            val cooled = lastPlayed == 0L || nowMs - lastPlayed >= RecommendationEngine.FAVORITES_COOLDOWN_MS
+            if (cooled) {
+                put(song, setOf("liked"), PersonalBucket.FAVORITES_REVISIT)
+            } else if (song.videoId !in byId && fallbackIds.add(song.videoId)) {
+                fallbackCandidates += RankCandidate(song, setOf("liked"))
+            }
+        }
+        for (song in exploreSongs) {
+            if (!isSuppressed(song, feedback, nowMs)) put(song, setOf("explore"), PersonalBucket.EXPLORE)
+        }
+        // High-completion tracks cooled >=3 days also qualify as revisit anchors.
+        for ((id, signal) in feedback.tracks) {
+            if (signal.completes >= 3 && !isSuppressedForId(id, signal, feedback, nowMs) &&
+                nowMs - signal.lastPlayedAtMs >= RecommendationEngine.FAVORITES_COOLDOWN_MS
+            ) {
+                val match = (daily + forYou + liked + exploreSongs).firstOrNull { it.videoId == id }
+                if (match != null) put(match, setOf("highComplete"), PersonalBucket.FAVORITES_REVISIT)
+            }
+        }
+        for (song in recent) {
+            if (song.videoId !in byId && song.videoId !in fallbackIds && !isSuppressed(song, feedback, nowMs)) {
+                fallbackIds += song.videoId
+                fallbackCandidates += RankCandidate(song, setOf("recent"))
+            }
+        }
+
+        val scored = byId.values.map {
+            RecommendationEngine.toScoredCandidate(it, feedback, nowMs, StationMode.PERSONAL, taste)
+        }
+        val fallbackScored = fallbackCandidates.map {
+            RecommendationEngine.toScoredCandidate(it, feedback, nowMs, StationMode.PERSONAL, taste)
+        }
+        return RecommendationEngine.calibratedPersonalRerank(
+            scored = scored.shuffled(random),
+            limit = limit,
+            lambda = RecommendationEngine.LAMBDA_PERSONAL,
+            artistGap = RecommendationEngine.ARTIST_GAP_DEFAULT,
+            albumGap = RecommendationEngine.ALBUM_GAP_DEFAULT,
+            maxPerArtist = maxPerArtist,
+            fallback = fallbackScored,
+        )
+    }
+
+    private fun isSuppressed(song: Song, feedback: FeedbackSnapshot, nowMs: Long): Boolean =
+        RecommendationEngine.isSkipSuppressed(feedback.tracks[song.videoId], song.videoId in feedback.likedIds, nowMs)
+
+    private fun isSuppressedForId(id: String, signal: com.music.bitchord.data.recommend.TrackSignal, feedback: FeedbackSnapshot, nowMs: Long): Boolean =
+        RecommendationEngine.isSkipSuppressed(signal, id in feedback.likedIds, nowMs)
+
     fun assembleDiscoveryQueue(
         candidates: List<Song>,
         excludedIds: Set<String>,
         maxPerArtist: Int = 3,
         limit: Int = 60,
         random: Random = Random.Default,
-    ): List<Song> {
+        feedback: FeedbackSnapshot = FeedbackSnapshot(),
+        nowMs: Long = System.currentTimeMillis(),
+        sourceTagsById: Map<String, Set<String>> = emptyMap(),
+        seedHitsById: Map<String, Int> = emptyMap(),
+        seedsById: Map<String, Set<String>> = emptyMap(),
+        maxSeeds: Int = 4,
+    ): List<Song> = assembleDiscoveryScored(
+        candidates = candidates,
+        excludedIds = excludedIds,
+        maxPerArtist = maxPerArtist,
+        limit = limit,
+        random = random,
+        feedback = feedback,
+        nowMs = nowMs,
+        sourceTagsById = sourceTagsById,
+        seedHitsById = seedHitsById,
+        seedsById = seedsById,
+        maxSeeds = maxSeeds,
+    ).map { it.song }
+
+    /**
+     * Strictly removes every song in [excludedIds] (listening history + liked tracks)
+     * and never relaxes that hard contract even on sparse pools (Spec §3.4, §6).
+     */
+    fun assembleDiscoveryScored(
+        candidates: List<Song>,
+        excludedIds: Set<String>,
+        maxPerArtist: Int = 3,
+        limit: Int = 60,
+        random: Random = Random.Default,
+        feedback: FeedbackSnapshot = FeedbackSnapshot(),
+        nowMs: Long = System.currentTimeMillis(),
+        sourceTagsById: Map<String, Set<String>> = emptyMap(),
+        seedHitsById: Map<String, Int> = emptyMap(),
+        seedsById: Map<String, Set<String>> = emptyMap(),
+        maxSeeds: Int = 4,
+    ): List<ScoredCandidate> {
         val filtered = candidates
+            .asSequence()
             .filter { it.videoId !in excludedIds && it.title.isNotBlank() }
             .distinctBy { it.videoId }
+            .filter { !RecommendationEngine.isSkipSuppressed(feedback.tracks[it.videoId], false, nowMs) }
+            .map { song ->
+                val sources = sourceTagsById[song.videoId] ?: setOf("explore")
+                RankCandidate(
+                    song = song,
+                    sources = sources,
+                    seedHits = seedHitsById[song.videoId] ?: 0,
+                    seeds = seedsById[song.videoId] ?: emptySet(),
+                )
+            }
+            .map { RecommendationEngine.toScoredCandidate(it, feedback, nowMs, StationMode.DISCOVERY, maxSeeds = maxSeeds) }
+            .toList()
             .shuffled(random)
-        return capPerArtist(filtered, maxPerArtist = maxPerArtist, limit = limit)
+        return RecommendationEngine.mmrRerank(
+            candidates = filtered,
+            limit = limit,
+            lambda = RecommendationEngine.LAMBDA_DISCOVERY,
+            artistGap = RecommendationEngine.ARTIST_GAP_DISCOVERY,
+            albumGap = RecommendationEngine.ALBUM_GAP_DEFAULT,
+            maxPerArtist = maxPerArtist,
+            strictCap = true,
+        )
     }
 
     fun assembleNewReleaseQueue(
@@ -245,13 +499,70 @@ internal object NeteaseRecommendations {
         maxPerArtist: Int = 3,
         limit: Int = 60,
         random: Random = Random.Default,
+        feedback: FeedbackSnapshot = FeedbackSnapshot(),
+        nowMs: Long = System.currentTimeMillis(),
     ): List<Song> {
-        val (preferredFallback, otherFallback) = fallbackNewTracks.partition { song ->
-            artistKeys(song).any { it in preferredArtistKeys }
+        val artistNewIds = artistNewTracks.mapTo(HashSet()) { it.videoId }
+        val (preferredFallback, otherFallback) = fallbackNewTracks
+            .filter { it.videoId !in artistNewIds }
+            .partition { song -> artistKeys(song).any { it in preferredArtistKeys } }
+        val candidates = LinkedHashMap<String, RankCandidate>()
+        artistNewTracks.forEach { song ->
+            if (song.videoId !in candidates) {
+                candidates[song.videoId] = RankCandidate(song = song, sources = setOf("artistNew"))
+            }
         }
-        val combined = artistNewTracks.shuffled(random) +
-            preferredFallback.shuffled(random) +
-            otherFallback.shuffled(random)
-        return capPerArtist(combined, maxPerArtist = maxPerArtist, limit = limit)
+        preferredFallback.forEach { song ->
+            if (song.videoId !in candidates) {
+                candidates[song.videoId] = RankCandidate(song = song, sources = setOf("preferredNew"), preferredArtist = true)
+            }
+        }
+        otherFallback.forEach { song ->
+            if (song.videoId !in candidates) {
+                candidates[song.videoId] = RankCandidate(song = song, sources = setOf("newRelease"))
+            }
+        }
+        val scored = candidates.values
+            .map { RecommendationEngine.toScoredCandidate(it, feedback, nowMs, StationMode.NEW_RELEASE) }
+            .shuffled(random)
+        return RecommendationEngine.mmrRerank(
+            candidates = scored,
+            limit = limit,
+            lambda = RecommendationEngine.LAMBDA_NEW_RELEASE,
+            artistGap = RecommendationEngine.ARTIST_GAP_DEFAULT,
+            albumGap = RecommendationEngine.ALBUM_GAP_DEFAULT,
+            maxPerArtist = maxPerArtist,
+            strictCap = true,
+        ).map { it.song }
+    }
+
+    /** Quick Picks v2: fatigue-aware ranking + MMR + artist spacing, capped at [limit]. */
+    fun rankQuickPicks(
+        candidates: List<Song>,
+        feedback: FeedbackSnapshot = FeedbackSnapshot(),
+        nowMs: Long = System.currentTimeMillis(),
+        limit: Int = 30,
+        random: Random = Random.Default,
+    ): List<Song> {
+        val scored = candidates.distinctBy { it.videoId }
+            .filter { !isSuppressed(it, feedback, nowMs) }
+            .map {
+                RecommendationEngine.toScoredCandidate(
+                    RankCandidate(song = it, sources = setOf("forYou", "daily")),
+                    feedback,
+                    nowMs,
+                    StationMode.QUICK_PICKS,
+                )
+            }
+            .shuffled(random)
+        return RecommendationEngine.mmrRerank(
+            candidates = scored,
+            limit = limit,
+            lambda = RecommendationEngine.LAMBDA_QUICK_PICKS,
+            artistGap = RecommendationEngine.ARTIST_GAP_DEFAULT,
+            albumGap = RecommendationEngine.ALBUM_GAP_DEFAULT,
+            maxPerArtist = 3,
+            strictCap = false,
+        ).map { it.song }
     }
 }

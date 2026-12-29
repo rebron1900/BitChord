@@ -5,6 +5,9 @@ import com.music.bitchord.data.model.ShelfItem
 import com.music.bitchord.data.model.Song
 import com.music.bitchord.data.model.TopPickMood
 import com.music.bitchord.data.model.WatchTarget
+import com.music.bitchord.data.recommend.FeedbackSnapshot
+import com.music.bitchord.data.recommend.PersonalBucket
+import com.music.bitchord.data.recommend.TrackSignal
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -34,14 +37,112 @@ class NeteaseRecommendationsTest {
     @BeforeTest
     fun resetArtistCacheBefore() {
         NeteaseArtistCache.install(MemoryNeteaseArtistCacheVault())
+        NeteaseRepository.feedbackProvider = null
         NeteaseRepository.clearRecommendationCaches()
     }
 
     @AfterTest
     fun resetArtistCacheAfter() {
         NeteaseArtistCache.install(MemoryNeteaseArtistCacheVault())
+        NeteaseRepository.feedbackProvider = null
         NeteaseRepository.clearRecommendationCaches()
     }
+
+    @Test
+    fun v2DiscoveryDropsSkipSuppressedCandidatesWithoutRelaxingExcludedIds() {
+        val pool = (1..20).map { song("s$it", "T$it", "ncmart:$it") }
+        val feedback = FeedbackSnapshot(
+            tracks = mapOf(
+                "s1" to TrackSignal(earlySkips = 3, completes = 0, lastEarlySkipAtMs = System.currentTimeMillis()),
+                "s2" to TrackSignal(earlySkips = 2, completes = 0, lastEarlySkipAtMs = System.currentTimeMillis()),
+            ),
+        )
+        val out = NeteaseRecommendations.assembleDiscoveryQueue(
+            candidates = pool,
+            excludedIds = setOf("s3", "s4"),
+            limit = 60,
+            feedback = feedback,
+        )
+        val ids = out.map { it.videoId }.toSet()
+        assertFalse("s1" in ids)
+        assertFalse("s2" in ids)
+        assertFalse("s3" in ids)
+        assertFalse("s4" in ids)
+        assertTrue(ids.size >= 10)
+    }
+
+    @Test
+    fun v2PersonalFavoritesRevisitOnlyTakesCooledLikedTracks() {
+        val nowMs = System.currentTimeMillis()
+        val dayMs = 24L * 60L * 60L * 1000L
+        val cooledLiked = (1..20).map { song("lc$it", "LC$it", "ncmart:l$it") }
+        val hotLiked = (1..10).map { song("lh$it", "LH$it", "ncmart:h$it") }
+        val daily = (1..40).map { song("d$it", "D$it", "ncmart:d$it") }
+        val forYou = (1..20).map { song("fy$it", "FY$it", "ncmart:fy$it") }
+        val feedback = FeedbackSnapshot(
+            tracks = hotLiked.associate { it.videoId to TrackSignal(lastPlayedAtMs = nowMs - dayMs, playMs = 120_000L, completes = 1) },
+            likedIds = (cooledLiked + hotLiked).map { it.videoId }.toSet(),
+        )
+        val scored = NeteaseRecommendations.assemblePersonalMixScored(
+            daily = daily,
+            forYou = forYou,
+            liked = cooledLiked + hotLiked,
+            recent = emptyList(),
+            limit = 60,
+            feedback = feedback,
+            nowMs = nowMs,
+            random = Random(5),
+        )
+        assertEquals(60, scored.size)
+        assertEquals(0, scored.count { it.bucket == PersonalBucket.FAVORITES_REVISIT && it.song.videoId.startsWith("lh") })
+        assertTrue(scored.any { it.bucket == PersonalBucket.FAVORITES_REVISIT && it.song.videoId.startsWith("lc") })
+    }
+
+    @Test
+    fun v2MoodPlaylistScorePenalizesEarlySkipHeavyArtists() {
+        val profile = NeteaseRecommendations.buildTasteProfile(
+            liked = listOf(song("1", "L1", "ncmart:10", "Fav")),
+            recent = emptyList(),
+            daily = emptyList(),
+        )
+        val clean = NeteaseRecommendations.MoodPlaylistCandidate(
+            item = ShelfItem("放松精选", "", null, null, "VL1"),
+            tags = listOf("放松"),
+            songs = (100..119).map { song(it.toString(), "Clean $it", "ncmart:${300 + it}") },
+        )
+        val skipHeavy = NeteaseRecommendations.MoodPlaylistCandidate(
+            item = ShelfItem("放松精选", "", null, null, "VL2"),
+            tags = listOf("放松"),
+            songs = (200..219).map { song(it.toString(), "Skip $it", "ncmart:${400 + it}") },
+        )
+        val feedback = FeedbackSnapshot(
+            artists = skipHeavy.songs.associate { s ->
+                com.music.bitchord.data.recommend.ArtistSignal(earlySkips = 8.0, completes = 0.0, alpha = 1.0, beta = 9.0)
+                    .let { a -> (s.artistId ?: "") to a }
+            },
+        )
+        val cleanScore = NeteaseRecommendations.scoreMoodPlaylist(clean, profile, listOf("放松"), feedback)
+        val skipScore = NeteaseRecommendations.scoreMoodPlaylist(skipHeavy, profile, listOf("放松"), feedback)
+        assertTrue(cleanScore > skipScore + 2.0, "early-skip heavy playlist must be penalized: clean=$cleanScore skip=$skipScore")
+    }
+
+    @Test
+    fun transportCountsBusinessAndHttpRateLimitCodesEvenWhenCallersSwallowThem() = runBlocking {
+        val before = NeteaseRateLimitMonitor.count()
+        Fixture { path ->
+            when (path) {
+                "/weapi/v3/discovery/recommend/songs" -> jsonOk("""{"code":406}""")
+                "/weapi/personalized/newsong" -> MockResponse().setResponseCode(429).setBody("rate limited")
+                else -> jsonOk("""{"code":200}""")
+            }
+        }.use { fx ->
+            // Both errors are swallowed by gateway/repository fallbacks, but transport records them.
+            runCatching { fx.gateway.daily() }
+            runCatching { fx.gateway.personalizedNewSongs(10) }
+        }
+        assertTrue(NeteaseRateLimitMonitor.count() > before, "rate-limit monitor must observe 406/429")
+    }
+
 
     private fun song(id: String, title: String, artistId: String, artistName: String = artistId) = Song(
         videoId = id,
